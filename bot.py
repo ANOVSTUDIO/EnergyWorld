@@ -1,377 +1,1133 @@
-# bot.py — Minecraft Telegram Bot + RCON (без mcrcon, БД в /app/data)
-import asyncio
-import json
-import os
-import random
-import socket
-import sqlite3
-import struct
-from datetime import datetime, timedelta
+# ENERGY WORLD • WOW Edition
+import asyncio, html, io, json, os, random, re, socket, sqlite3, struct
+from datetime import datetime, date, timedelta
 from pathlib import Path
-
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import (
+    Message, CallbackQuery, BufferedInputFile, InputMediaPhoto,
+    InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton
+)
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    PIL_OK = True
+except Exception as e:
+    print("[WARN] Pillow:", e); PIL_OK = False
 
-# ─────────────────────── НАСТРОЙКИ ───────────────────────
+# ─────────── CONFIG ───────────
 BOT_TOKEN = "8764208328:AAEDOJzJ5b8DnA2lHMgMZbONvy_pQEfsDHg"
-RCON_HOST = "65.108.18.7"
-RCON_PORT = 25922
-RCON_PASSWORD = "gJ13SVmJyx"
+RCON_HOST, RCON_PORT, RCON_PASSWORD = "65.108.18.7", 25922, "gJ13SVmJyx"
+CHANNEL, CHANNEL_URL = "enworu", "https://t.me/enworu"
+SITE, SERVER = "www.enwo.ru", "mc.enwo.ru"
+# ВСТАВЬ СВОЙ TG ID (узнать в @userinfobot) или задай env ADMIN_IDS=123,456
+ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+ADMIN_IDS |= {0}  # 0 игнорируется — замени на свой ID, например {123456789}
+# ──────────────────────────────
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app").exists() else BASE_DIR))
+BASE = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app").exists() else BASE))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = str(DATA_DIR / "bot.db")
-# ──────────────────────────────────────────────────────────
 
-bot = Bot(token=BOT_TOKEN)
+bot = Bot(BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
+BOT_USERNAME = "EnergyWorldBot"
 
-# ─────────────────────── БАЗА ───────────────────────
+DEF_SETTINGS = {
+    "daily_base": 50, "case_common": 50, "case_epic": 150, "case_legend": 500,
+    "channel_bonus": 150, "channel_item": "minecraft:diamond", "channel_amt": 3,
+    "mines_tnt": 3, "boss_turns": 5, "quiz_reward": 50,
+    "announce_rcon": 1, "maintenance": 0
+}
+DEF_DAILY_POOL = [
+    {"type": "coins", "amount": 50, "label": "🪙 50 монет"},
+    {"type": "item", "item": "minecraft:iron_ingot", "amount": 8, "label": "🔩 8 железа"},
+    {"type": "xp", "points": 300, "label": "✨ 300 XP"},
+]
+DEF_CASES = {
+    "common": [
+        {"type": "item", "item": "minecraft:coal", "amount": 16, "label": "🪨 16 угля", "w": 25},
+        {"type": "item", "item": "minecraft:iron_ingot", "amount": 12, "label": "🔩 12 железа", "w": 25},
+        {"type": "item", "item": "minecraft:diamond", "amount": 2, "label": "💎 2 алмаза", "w": 12},
+        {"type": "coins", "amount": 40, "label": "🪙 40 монет", "w": 15},
+        {"type": "xp", "points": 400, "label": "✨ 400 XP", "w": 15},
+    ],
+    "epic": [
+        {"type": "item", "item": "minecraft:diamond", "amount": 6, "label": "💎 6 алмазов", "w": 25},
+        {"type": "item", "item": "minecraft:emerald", "amount": 16, "label": "🟢 16 изумрудов", "w": 20},
+        {"type": "item", "item": "minecraft:golden_apple", "amount": 4, "label": "🍎 4 зол. яблока", "w": 15},
+        {"type": "coins", "amount": 150, "label": "🪙 150 монет", "w": 15},
+        {"type": "xp", "points": 1500, "label": "✨ 1500 XP", "w": 15},
+    ],
+    "legend": [
+        {"type": "item", "item": "minecraft:netherite_scrap", "amount": 2, "label": "🔥 2 незерит. обломка", "w": 15},
+        {"type": "item", "item": "minecraft:elytra", "amount": 1, "label": "🪽 Элитры", "w": 10},
+        {"type": "item", "item": "minecraft:totem_of_undying", "amount": 1, "label": "🧿 Тотем бессмертия", "w": 10},
+        {"type": "item", "item": "minecraft:diamond", "amount": 20, "label": "💎 20 алмазов", "w": 25},
+        {"type": "coins", "amount": 700, "label": "🪙 700 монет", "w": 20},
+        {"type": "xp", "points": 4000, "label": "✨ 4000 XP", "w": 20},
+    ],
+}
+DAILY_ITEMS = {3: ("minecraft:iron_ingot", 12, "🔩 12 железа"), 5: ("minecraft:gold_ingot", 8, "🥇 8 золота"), 7: ("minecraft:netherite_scrap", 1, "🔥 Незеритовый обломок")}
+
+# ─────────── DB ───────────
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    c = sqlite3.connect(DB_PATH, timeout=15); c.row_factory = sqlite3.Row
+    return c
 
 def init_db():
-    with db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                tg_id INTEGER PRIMARY KEY,
-                mc_nick TEXT,
-                coins INTEGER DEFAULT 0,
-                last_daily TEXT,
-                last_game TEXT,
-                vault TEXT DEFAULT '[]'
-            )
-        """)
-        conn.commit()
+    with db() as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS users(
+            tg_id INTEGER PRIMARY KEY, nick TEXT, coins INTEGER DEFAULT 100, xp INTEGER DEFAULT 0,
+            streak INTEGER DEFAULT 0, last_daily TEXT, last_game TEXT, vault TEXT DEFAULT '[]',
+            stats TEXT DEFAULT '{}', quests TEXT DEFAULT '{}', game TEXT DEFAULT '{}',
+            ref_by INTEGER DEFAULT 0, ref_count INTEGER DEFAULT 0, sub_bonus INTEGER DEFAULT 0,
+            bet INTEGER DEFAULT 25
+        )""")
+        c.execute("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
+        c.execute("CREATE TABLE IF NOT EXISTS admins(tg_id INTEGER PRIMARY KEY)")
+        c.execute("CREATE TABLE IF NOT EXISTS promos(code TEXT PRIMARY KEY, coins INT, xp INT, uses INT DEFAULT 0, max_uses INT DEFAULT 0)")
+        c.execute("CREATE TABLE IF NOT EXISTS promo_used(code TEXT, tg_id INTEGER, PRIMARY KEY(code,tg_id))")
+        for n, d in [("sub_bonus", "INTEGER DEFAULT 0"), ("bet", "INTEGER DEFAULT 25"), ("nick", "TEXT"), ("stats", "TEXT DEFAULT '{}'")]:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
+            if n not in cols: c.execute(f"ALTER TABLE users ADD COLUMN {n} {d}")
+        c.commit()
 
-def get_user(tg_id):
-    with db() as conn:
-        row = conn.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
-    if not row:
-        with db() as conn:
-            conn.execute("INSERT INTO users (tg_id) VALUES (?)", (tg_id,))
-            conn.commit()
-        return get_user(tg_id)
-    return dict(row)
+def get_u(tg_id: int):
+    with db() as c:
+        r = c.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+    if not r:
+        with db() as c:
+            c.execute("INSERT INTO users(tg_id) VALUES(?)", (tg_id,)); c.commit()
+        return get_u(tg_id)
+    u = dict(r)
+    for k in ("vault", "stats", "quests", "game"): u[k] = json.loads(u[k] or "{}" if k != "vault" else u[k] or "[]")
+    return u
 
-def update_user(tg_id, **kw):
-    if not kw:
-        return
-    fields = ", ".join(f"{k}=?" for k in kw)
-    with db() as conn:
-        conn.execute(f"UPDATE users SET {fields} WHERE tg_id=?", (*kw.values(), tg_id))
-        conn.commit()
+def save_u(tg_id: int, u: dict):
+    with db() as c:
+        c.execute("""UPDATE users SET nick=?,coins=?,xp=?,streak=?,last_daily=?,last_game=?,vault=?,
+            stats=?,quests=?,game=?,ref_by=?,ref_count=?,sub_bonus=?,bet=? WHERE tg_id=?""", (
+            u.get("nick"), u.get("coins", 0), u.get("xp", 0), u.get("streak", 0),
+            u.get("last_daily"), u.get("last_game"),
+            json.dumps(u.get("vault", []), ensure_ascii=False),
+            json.dumps(u.get("stats", {}), ensure_ascii=False),
+            json.dumps(u.get("quests", {}), ensure_ascii=False),
+            json.dumps(u.get("game", {}), ensure_ascii=False),
+            u.get("ref_by", 0), u.get("ref_count", 0), u.get("sub_bonus", 0), u.get("bet", 25), tg_id
+        )); c.commit()
 
-# ─────────────────────── RCON (встроенный socket, без mcrcon) ───────────────────────
-def _rcon_pack(req_id: int, pkt_type: int, payload: str) -> bytes:
-    data = struct.pack("<ii", req_id, pkt_type) + payload.encode("utf-8") + b"\x00\x00"
-    return struct.pack("<i", len(data)) + data
+def cfg(k, default=None):
+    with db() as c:
+        r = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+    if r is None: return DEF_SETTINGS.get(k, default)
+    try: return json.loads(r[0])
+    except Exception: return r[0]
 
-def _rcon_recv(sock: socket.socket):
-    raw_len = b""
-    while len(raw_len) < 4:
-        chunk = sock.recv(4 - len(raw_len))
-        if not chunk:
-            return -1, 0, ""
-        raw_len += chunk
-    length = struct.unpack("<i", raw_len)[0]
-    data = b""
-    while len(data) < length:
-        chunk = sock.recv(length - len(data))
-        if not chunk:
-            break
-        data += chunk
-    if len(data) < 8:
-        return -1, 0, ""
-    req_id, pkt_type = struct.unpack("<ii", data[:8])
-    body = data[8:]
-    while body.endswith(b"\x00"):
-        body = body[:-1]
-    return req_id, pkt_type, body.decode("utf-8", errors="ignore")
+def set_cfg(k, v):
+    with db() as c:
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k, json.dumps(v, ensure_ascii=False)))
+        c.commit()
 
-def _rcon_sync(cmd: str) -> str:
-    try:
-        with socket.create_connection((RCON_HOST, RCON_PORT), timeout=5) as sock:
-            sock.settimeout(3)
-            # Авторизация
-            sock.sendall(_rcon_pack(1, 3, RCON_PASSWORD))
-            auth_ok = False
-            for _ in range(5):
-                rid, ptype, _ = _rcon_recv(sock)
-                if rid == -1:
-                    print("[RCON] Auth failed (id=-1)")
-                    return ""
-                if rid == 1 and ptype == 2:
-                    auth_ok = True
-                    break
-                if rid == 1 and ptype == 0:
-                    # некоторые сервера сначала шлют пустой пакет
-                    continue
-            if not auth_ok:
-                print("[RCON] Auth failed (no auth response)")
-                return ""
+def get_pools():
+    daily = cfg("pool_daily") or DEF_DAILY_POOL
+    cases = cfg("pool_cases") or DEF_CASES
+    if not isinstance(daily, list): daily = DEF_DAILY_POOL
+    if not isinstance(cases, dict): cases = DEF_CASES
+    for t in ("common", "epic", "legend"):
+        if not isinstance(cases.get(t), list) or not cases[t]: cases[t] = DEF_CASES[t]
+    return daily, cases
 
-            # Команда
-            sock.sendall(_rcon_pack(2, 2, cmd))
-            result = ""
-            for _ in range(5):
-                try:
-                    rid, ptype, body = _rcon_recv(sock)
-                except socket.timeout:
-                    break
-                if rid == -1:
-                    break
-                if rid == 2:
-                    if body:
-                        result += body
-                    # для give/xp обычно один ответ; если пришёл пустой — выходим
-                    if ptype == 0:
-                        # подождём ещё чуть-чуть на случай фрагмента
-                        sock.settimeout(0.2)
-                        try:
-                            rid2, ptype2, body2 = _rcon_recv(sock)
-                            if rid2 == 2 and body2:
-                                result += body2
-                        except Exception:
-                            pass
-                        break
-            return result
-    except Exception as e:
-        print(f"[RCON ERROR] {e}")
-        return ""
+def is_admin(uid: int) -> bool:
+    if uid in ADMIN_IDS: return True
+    with db() as c:
+        return c.execute("SELECT 1 FROM admins WHERE tg_id=?", (uid,)).fetchone() is not None
 
-async def rcon(cmd: str) -> str:
-    return await asyncio.to_thread(_rcon_sync, cmd)
+def get_quests(u: dict):
+    today = date.today().isoformat()
+    q = u.get("quests") or {}
+    if q.get("date") != today:
+        q = {"date": today, "prog": {"games": 0, "cases": 0, "daily": 0, "mines": 0, "sub": 0}, "claimed": []}
+        u["quests"] = q
+    return q
 
-# ─────────────────────── НАГРАДЫ ───────────────────────
-DAILY_REWARDS = [
-    {"type": "item", "item": "minecraft:diamond", "amount": 3, "label": "💎 3 алмаза"},
-    {"type": "item", "item": "minecraft:iron_ingot", "amount": 16, "label": "🔩 16 железа"},
-    {"type": "item", "item": "minecraft:golden_apple", "amount": 2, "label": "🍎 2 золотых яблока"},
-    {"type": "xp", "points": 500, "label": "✨ 500 XP"},
-    {"type": "coins", "amount": 50, "label": "🪙 50 монет"},
-]
+QUEST_DEFS = [("games", "🎮 Сыграть 2 мини-игры", 2, 60, 200), ("cases", "📦 Открыть кейс", 1, 80, 250),
+              ("daily", "🎁 Забрать ежедневку", 1, 50, 150), ("mines", "⛏ Победить в Шахте", 1, 100, 300),
+              ("sub", "📢 Подписаться на @enworu", 1, 150, 300)]
 
-CASE_REWARDS = [
-    {"type": "item", "item": "minecraft:netherite_scrap", "amount": 1, "label": "🔥 Незеритовый обломок", "weight": 5},
-    {"type": "item", "item": "minecraft:diamond", "amount": 10, "label": "💎 10 алмазов", "weight": 20},
-    {"type": "item", "item": "minecraft:emerald", "amount": 32, "label": "🟢 32 изумруда", "weight": 15},
-    {"type": "xp", "points": 2000, "label": "✨ 2000 XP", "weight": 30},
-    {"type": "coins", "amount": 200, "label": "🪙 200 монет", "weight": 30},
-]
+def rank(xp: int):
+    rs = [(0, "🪵 Деревенский Шахтёр"), (500, "⛏ Опытный Рудокоп"), (1500, "⚔️ Рыцарь Эндера"),
+          (4000, "🔥 Повелитель Незера"), (10000, "👑 Легенда EnergyWorld")]
+    cur, nxt = rs[0], None
+    for r in rs:
+        if xp >= r[0]: cur = r
+        elif nxt is None: nxt = r; break
+    pct = 100 if not nxt else int((xp - cur[0]) / max(1, nxt[0] - cur[0]) * 100)
+    return cur[1], (nxt[0] if nxt else None), max(0, min(100, pct))
 
-def pick_weighted(items):
-    total = sum(i.get("weight", 1) for i in items)
-    r = random.uniform(0, total)
-    upto = 0
-    for it in items:
-        w = it.get("weight", 1)
-        if upto + w >= r:
-            return it
-        upto += w
+def pick_w(items, wk="w"):
+    tot = sum(max(1, int(i.get(wk, i.get("weight", 1)))) for i in items)
+    r = random.uniform(0, tot); up = 0
+    for i in items:
+        w = max(1, int(i.get(wk, i.get("weight", 1))))
+        if up + w >= r: return i
+        up += w
     return items[-1]
 
-def vault_add(tg_id, reward):
-    u = get_user(tg_id)
-    vault = json.loads(u["vault"] or "[]")
-    vault.append(reward)
-    update_user(tg_id, vault=json.dumps(vault, ensure_ascii=False))
+def grant(u: dict, rw: dict):
+    t = rw.get("type", "item")
+    if t == "coins": u["coins"] = u.get("coins", 0) + int(rw.get("amount", 0))
+    elif t == "xp": u["xp"] = u.get("xp", 0) + int(rw.get("points", 0))
+    else: u["vault"].append(rw)
+    if "label" not in rw: rw["label"] = rw.get("item", "Награда")
 
-# ─────────────────────── КНОПКИ ───────────────────────
-def main_kb():
+# ─────────── RCON ───────────
+def _rpack(rid, tp, payload):
+    d = struct.pack("<ii", rid, tp) + payload.encode() + b"\x00\x00"
+    return struct.pack("<i", len(d)) + d
+
+def _rrecv(s):
+    rl = b""
+    while len(rl) < 4:
+        ch = s.recv(4 - len(rl))
+        if not ch: return -1, 0, ""
+        rl += ch
+    ln = struct.unpack("<i", rl)[0]; d = b""
+    while len(d) < ln:
+        ch = s.recv(ln - len(d))
+        if not ch: break
+        d += ch
+    if len(d) < 8: return -1, 0, ""
+    rid, tp = struct.unpack("<ii", d[:8]); b = d[8:]
+    while b.endswith(b"\x00"): b = b[:-1]
+    return rid, tp, b.decode(errors="ignore")
+
+def _rcon_sync(cmd):
+    try:
+        with socket.create_connection((RCON_HOST, RCON_PORT), timeout=5) as s:
+            s.settimeout(3); s.sendall(_rpack(1, 3, RCON_PASSWORD))
+            for _ in range(5):
+                rid, tp, _ = _rrecv(s)
+                if rid == -1: return ""
+                if rid == 1 and tp == 2: break
+            else: return ""
+            s.sendall(_rpack(2, 2, cmd)); res = ""
+            for _ in range(5):
+                try: rid, tp, b = _rrecv(s)
+                except socket.timeout: break
+                if rid == -1: break
+                if rid == 2:
+                    res += b
+                    if tp == 0: break
+            return res
+    except Exception as e:
+        print("[RCON]", e); return ""
+
+async def rcon(cmd: str): return await asyncio.to_thread(_rcon_sync, cmd)
+
+# ─────────── PILLOW CARDS ───────────
+EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u2640-\u2642\u2695-\u2696\u2705\u274C\u2B50\uFE0F]", flags=re.UNICODE)
+def clean(s): return EMOJI_RE.sub("", str(s or "")).strip()
+_fonts = {}
+def font(sz, b=True):
+    key = (sz, b)
+    if key in _fonts: return _fonts[key]
+    if not PIL_OK: return None
+    cands = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if b else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if b else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf" if b else "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf" if b else "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ]
+    local = DATA_DIR / ("f-bold.ttf" if b else "f-reg.ttf")
+    if local.exists() and local.stat().st_size > 10000: cands.insert(0, str(local))
+    for p in cands:
+        if Path(p).exists():
+            try: _fonts[key] = ImageFont.truetype(p, sz); return _fonts[key]
+            except Exception: pass
+    try: _fonts[key] = ImageFont.load_default(); return _fonts[key]
+    except Exception: return None
+
+def build_card(title, sub, lines, accent=(70, 130, 255), progress=None, footer="", mode=None, extra=None):
+    if not PIL_OK: return None
+    extra = extra or {}; W, H = 1000, 600
+    img = Image.new("RGB", (W, H), (10, 13, 22)); d = ImageDraw.Draw(img)
+    for y in range(H):
+        t = y / H
+        d.line([(0, y), (W, y)], fill=(int(10+14*t), int(13+18*t), int(24+34*t)))
+    for x in range(0, W, 50): d.line([(x, 0), (x, H)], fill=(22, 28, 48))
+    for y in range(0, H, 50): d.line([(0, y), (W, y)], fill=(22, 28, 48))
+    d.rounded_rectangle((30, 26, W-30, H-26), radius=26, fill=(15, 19, 33), outline=(*accent, ), width=3)
+    d.rounded_rectangle((48, 38, 270, 68), radius=12, fill=accent)
+    d.text((62, 43), "ENERGY WORLD", font=font(15), fill=(255, 255, 255))
+    d.text((56, 86), clean(title)[:34], font=font(38), fill=(246, 249, 255))
+    d.text((58, 136), clean(sub)[:76], font=font(19, False), fill=(160, 176, 212))
+    d.line([(58, 170), (W-58, 170)], fill=(48, 60, 96), width=2)
+
+    y = 188
+    for ln in lines[:6]:
+        txt = clean(ln)
+        if len(txt) > 78: txt = txt[:75] + "..."
+        d.rounded_rectangle((58, y+5, 68, y+23), radius=4, fill=accent)
+        d.text((82, y), txt, font=font(19), fill=(228, 235, 250))
+        y += 30
+
+    if mode == "mines":
+        opened, mines = set(extra.get("opened", [])), set(extra.get("mines", []))
+        bust, bet, mult = extra.get("bust"), extra.get("bet", 25), extra.get("mult", 1.0)
+        sx, sy, cell, gap = 330, 190, 96, 12
+        for i in range(9):
+            r, c = divmod(i, 3); x = sx + c*(cell+gap); yy = sy + r*(cell+gap)
+            if i in opened or bust:
+                if i in mines: bg, bd, lb = (170, 35, 45), (255, 95, 105), "TNT"
+                else: bg, bd, lb = (26, 78, 60), (75, 230, 145), "SAFE"
+            else: bg, bd, lb = (30, 37, 60), (75, 95, 145), str(i+1)
+            d.rounded_rectangle((x, yy, x+cell, yy+cell), radius=14, fill=bg, outline=bd, width=2)
+            bb = d.textbbox((0, 0), lb, font=font(22 if len(lb) < 3 else 15))
+            d.text((x+(cell-(bb[2]-bb[0]))/2, yy+(cell-(bb[3]-bb[1]))/2-3), lb, font=font(22 if len(lb) < 3 else 15), fill=(255, 255, 255))
+        d.text((58, 370), f"Ставка: {bet}  |  Множитель: x{mult:.2f}  |  Выигрыш: {int(bet*mult)}", font=font(19), fill=(190, 220, 200))
+    elif mode == "boss":
+        hp, mx = max(0, extra.get("hp", 0)), max(1, extra.get("max_hp", 1))
+        pct = int(hp / mx * 100)
+        d.text((58, 190), f"HP: {hp}/{mx}   Ходов: {extra.get('turns',0)}   Урон: {extra.get('dmg',0)}", font=font(20), fill=(255, 200, 210))
+        d.rounded_rectangle((58, 232, W-58, 276), radius=18, fill=(50, 24, 34))
+        if pct > 0: d.rounded_rectangle((58, 232, 58+int((W-116)*pct/100), 276), radius=18, fill=(230, 65, 85))
+        d.text((58, 300), clean(extra.get("log", ""))[:70], font=font(20), fill=(255, 235, 180))
+    elif mode == "wheel":
+        cx, cy, R = 740, 370, 165; segs = extra.get("segs", [0, 0.5, 1, 2, 3, 5]); res = extra.get("res_idx", 0)
+        cols = [(80, 110, 220), (40, 50, 90), (230, 90, 110), (40, 50, 90), (245, 180, 60), (40, 50, 90), (90, 220, 140), (40, 50, 90)]
+        import math
+        for i, sg in enumerate(segs):
+            a0 = -90 + i * 360 / len(segs); a1 = a0 + 360 / len(segs)
+            d.pieslice((cx-R, cy-R, cx+R, cy+R), a0, a1, fill=cols[i % len(cols)], outline=(20, 24, 40))
+            am = math.radians((a0+a1)/2)
+            tx, ty = cx + math.cos(am)*(R*0.62), cy + math.sin(am)*(R*0.62)
+            lb = f"x{sg:g}"
+            bb = d.textbbox((0, 0), lb, font=font(18))
+            d.text((tx-(bb[2]-bb[0])/2, ty-(bb[3]-bb[1])/2), lb, font=font(18), fill=(255, 255, 255))
+        d.polygon([(cx, cy-R-28), (cx-18, cy-R+12), (cx+18, cy-R+12)], fill=(255, 230, 90))
+        d.ellipse((cx-42, cy-42, cx+42, cy+42), fill=(18, 22, 38), outline=(*accent, ), width=3)
+        d.text((cx-24, cy-14), f"x{segs[res]:g}", font=font(22), fill=(255, 235, 160))
+    elif mode == "daily":
+        streak, claimed = extra.get("streak", 0), extra.get("claimed", False)
+        days = ["50", "75", "100", "150", "200", "300", "JACK"]
+        x0, y0, bw, bh, gap = 58, 195, 112, 150, 14
+        for i, val in enumerate(days):
+            x = x0 + i*(bw+gap)
+            done, cur = i < streak, i == streak and not claimed
+            bg = (36, 46, 76) if cur else ((28, 72, 54) if done else (24, 29, 48))
+            bd = (255, 200, 70) if cur else ((80, 220, 140) if done else (55, 68, 105))
+            d.rounded_rectangle((x, y0, x+bw, y0+bh), radius=12, fill=bg, outline=bd, width=2)
+            d.text((x+8, y0+10), f"D{i+1}", font=font(16), fill=(230, 238, 255))
+            d.text((x+8, y0+52), val, font=font(17), fill=(255, 220, 120) if i == 6 else (190, 235, 210))
+            if done: d.text((x+22, y0+108), "OK", font=font(17), fill=(90, 240, 150))
+            elif cur: d.text((x+6, y0+108), "СЕЙЧАС", font=font(13), fill=(255, 210, 80))
+    elif mode == "case":
+        d.rounded_rectangle((360, 185, 640, 465), radius=22, fill=(28, 34, 58), outline=(*accent, ), width=4)
+        d.rectangle((360, 265, 640, 315), fill=accent)
+        d.rectangle((478, 185, 522, 465), fill=accent)
+        d.ellipse((485, 340, 515, 380), fill=(255, 235, 150))
+        d.text((365, 490), clean(extra.get("label", ""))[:42], font=font(25), fill=(255, 240, 190))
+
+    if progress:
+        pct, label = max(0, min(100, int(progress[0]))), str(progress[1])
+        by = H - 108
+        d.text((58, by-28), clean(label)[:70], font=font(17), fill=(190, 205, 240))
+        d.rounded_rectangle((58, by, W-58, by+20), radius=10, fill=(26, 32, 54))
+        if pct > 0: d.rounded_rectangle((58, by, 58+max(20, int((W-116)*pct/100)), by+20), radius=10, fill=accent)
+    if footer:
+        d.text((58, H-68), clean(footer)[:92], font=font(15, False), fill=(120, 138, 180))
+    buf = io.BytesIO(); img.save(buf, "PNG", optimize=True); return buf.getvalue()
+
+async def send_card(target, title, sub, lines, kb=None, accent=(70, 130, 255), progress=None, footer="", mode=None, extra=None):
+    png = await asyncio.to_thread(build_card, title, sub, lines, accent, progress, footer, mode, extra) if PIL_OK else None
+    cap = f"<b>{html.escape(title)}</b>\n<i>{html.escape(sub)}</i>"
+    if lines and mode is None: cap += "\n\n" + "\n".join(f"• {html.escape(x)}" for x in lines[:6])
+    if png:
+        try:
+            if isinstance(target, CallbackQuery):
+                if target.message.photo:
+                    await target.message.edit_media(InputMediaPhoto(media=BufferedInputFile(png, "card.png"), caption=cap, parse_mode="HTML"), reply_markup=kb)
+                    return
+                await target.message.answer_photo(BufferedInputFile(png, "card.png"), caption=cap, reply_markup=kb, parse_mode="HTML"); return
+            await target.answer_photo(BufferedInputFile(png, "card.png"), caption=cap, reply_markup=kb, parse_mode="HTML"); return
+        except Exception as e: print("[CARD]", e)
+    txt = f"<b>{html.escape(title)}</b>\n{html.escape(sub)}\n\n" + "\n".join(f"• {html.escape(x)}" for x in lines)
+    if isinstance(target, CallbackQuery):
+        try: await target.message.edit_text(txt, reply_markup=kb, parse_mode="HTML"); return
+        except Exception: pass
+        await target.message.answer(txt, reply_markup=kb, parse_mode="HTML")
+    else: await target.answer(txt, reply_markup=kb, parse_mode="HTML")
+
+# ─────────── KEYBOARDS ───────────
+def bottom_kb(uid):
+    rows = [
+        [KeyboardButton(text="🎮 Игры"), KeyboardButton(text="🎁 Ежедневно")],
+        [KeyboardButton(text="📦 Кейсы"), KeyboardButton(text="🗡 Квесты")],
+        [KeyboardButton(text="🏆 Сокровищница"), KeyboardButton(text="👤 Профиль")],
+        [KeyboardButton(text="📢 Канал @enworu"), KeyboardButton(text="🔗 Привязать ник")],
+    ]
+    rows.append([KeyboardButton(text="ℹ️ Помощь")] + ([KeyboardButton(text="👑 Админка")] if is_admin(uid) else []))
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+
+def kb_back(to="main_menu"):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data=to)]])
+
+def kb_main():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🎁 Ежедневный сундук", callback_data="daily")],
-        [InlineKeyboardButton(text="🎲 Мини-игра", callback_data="game")],
-        [InlineKeyboardButton(text="📦 Кейс (50 🪙)", callback_data="case")],
-        [InlineKeyboardButton(text="🏆 Сокровищница", callback_data="vault")],
-        [InlineKeyboardButton(text="🔗 Привязать ник", callback_data="link")],
-        [InlineKeyboardButton(text="💰 Баланс", callback_data="balance")],
+        [InlineKeyboardButton(text="🎮 Мини-игры", callback_data="games"), InlineKeyboardButton(text="📦 Кейсы", callback_data="cases")],
+        [InlineKeyboardButton(text="🎁 Ежедневный бонус", callback_data="daily"), InlineKeyboardButton(text="🗡 Квесты", callback_data="quests")],
+        [InlineKeyboardButton(text="📢 Подписка @enworu +бонус", callback_data="sub_check")],
+        [InlineKeyboardButton(text="🏆 Эндер-Сокровищница", callback_data="vault")],
+        [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"), InlineKeyboardButton(text="🔗 Ник", callback_data="link")],
+        [InlineKeyboardButton(text="🌐 Сайт", url="https://www.enwo.ru"), InlineKeyboardButton(text="📢 Канал", url=CHANNEL_URL)],
     ])
 
-def back_kb():
+def kb_games():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔙 В меню", callback_data="back")]
+        [InlineKeyboardButton(text="⛏ Шахта Дракона (Mines)", callback_data="mines_menu")],
+        [InlineKeyboardButton(text="🐉 Битва с Боссом", callback_data="boss_start")],
+        [InlineKeyboardButton(text="🎰 Колесо Фортуны", callback_data="roul_menu")],
+        [InlineKeyboardButton(text="🧠 Викторина Minecraft", callback_data="quiz_start")],
+        [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")],
     ])
 
-def vault_kb(count):
+def kb_cases():
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"📥 Забрать всё ({count})", callback_data="claim")],
-        [InlineKeyboardButton(text="🔙 В меню", callback_data="back")],
+        [InlineKeyboardButton(text=f"⛏ Шахтёрский — {cfg('case_common')} 🪙", callback_data="case_common")],
+        [InlineKeyboardButton(text=f"🔮 Эпический — {cfg('case_epic')} 🪙", callback_data="case_epic")],
+        [InlineKeyboardButton(text=f"🔥 Легендарный — {cfg('case_legend')} 🪙", callback_data="case_legend")],
+        [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")],
     ])
 
-# ─────────────────────── ХЕНДЛЕРЫ ───────────────────────
-class NickState(StatesGroup):
-    waiting = State()
+def kb_mines_bet(bet):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➖ -10", callback_data="mb_m"), InlineKeyboardButton(text=f"Ставка: {bet} 🪙", callback_data="noop"), InlineKeyboardButton(text="➕ +10", callback_data="mb_p")],
+        [InlineKeyboardButton(text="▶️ НАЧАТЬ СПУСК", callback_data="mines_start")],
+        [InlineKeyboardButton(text="🔙 К играм", callback_data="games")],
+    ])
 
-@dp.message(Command("start"))
-async def start(m: Message):
-    get_user(m.from_user.id)
-    await m.answer(
-        "🏴‍☠️ *Сокровищница* открыта!\n\n"
-        "Привяжи ник, забирай награды и получай их в Minecraft.",
-        reply_markup=main_kb(),
-        parse_mode="Markdown",
-    )
+def kb_mines_grid(g):
+    rows, op = [], set(g.get("opened", []))
+    for r in range(3):
+        rows.append([InlineKeyboardButton(text=("💎" if r*3+c in op else f"⬜ {r*3+c+1}"), callback_data=f"mines_pick_{r*3+c}") for c in range(3)])
+    rows.append([InlineKeyboardButton(text=f"💰 ЗАБРАТЬ {int(g.get('bet', 25)*g.get('mult', 1))} 🪙", callback_data="mines_cash")])
+    rows.append([InlineKeyboardButton(text="🔙 К играм", callback_data="games")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
-@dp.callback_query(F.data == "link")
-async def link(c: CallbackQuery, state: FSMContext):
-    await c.message.answer("Введи Minecraft-ник (латиница, до 16 символов):")
-    await state.set_state(NickState.waiting)
-    await c.answer()
+def kb_boss():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⚔️ Удар", callback_data="boss_normal"), InlineKeyboardButton(text="💥 Крит", callback_data="boss_crit")],
+        [InlineKeyboardButton(text="⚡ Ярость (40 🪙)", callback_data="boss_fury")],
+        [InlineKeyboardButton(text="🏳 Завершить рейд", callback_data="boss_finish")],
+    ])
 
-@dp.message(NickState.waiting)
-async def link_done(m: Message, state: FSMContext):
-    nick = (m.text or "").strip()
-    if not nick.isascii() or len(nick) > 16:
-        await m.answer("❌ Только латиница, до 16 символов. Попробуй ещё.")
+def kb_roul(bet):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➖ -10", callback_data="rb_m"), InlineKeyboardButton(text=f"Ставка: {bet} 🪙", callback_data="noop"), InlineKeyboardButton(text="➕ +10", callback_data="rb_p")],
+        [InlineKeyboardButton(text="🎰 КРУТИТЬ!", callback_data="roul_spin")],
+        [InlineKeyboardButton(text="🔙 К играм", callback_data="games")],
+    ])
+
+def kb_admin():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="adm_stats"), InlineKeyboardButton(text="⚙️ Экономика", callback_data="adm_econ")],
+        [InlineKeyboardButton(text="💰 +100 🪙 себе", callback_data="adm_self_100"), InlineKeyboardButton(text="💰 +500 🪙 себе", callback_data="adm_self_500"), InlineKeyboardButton(text="💰 +1000 🪙", callback_data="adm_self_1000")],
+        [InlineKeyboardButton(text="⭐ +500 XP себе", callback_data="adm_self_xp"), InlineKeyboardButton(text="🎁 +Алмаз себе", callback_data="adm_self_item")],
+        [InlineKeyboardButton(text="👤 Выдать пользователю", callback_data="adm_input_give")],
+        [InlineKeyboardButton(text="🎁 Пулы наград JSON", callback_data="adm_pools")],
+        [InlineKeyboardButton(text="📦 Промокод создать", callback_data="adm_input_promo")],
+        [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm_input_bcast")],
+        [InlineKeyboardButton(text="🔧 RCON команда", callback_data="adm_input_rcon")],
+        [InlineKeyboardButton(text="👑 Админы", callback_data="adm_admins"), InlineKeyboardButton(text=f"🛠 Тех.работы: {'ON' if cfg('maintenance') else 'OFF'}", callback_data="adm_maint")],
+        [InlineKeyboardButton(text="🔄 Сбросить кулдауны всем", callback_data="adm_reset_cd")],
+        [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")],
+    ])
+
+# ─────────── STATES ───────────
+class NickFSM(StatesGroup): wait = State()
+class AdmFSM(StatesGroup): wait = State()
+
+# ─────────── MIDDLEWARE MAINTENANCE ───────────
+@dp.message.middleware()
+async def mw_m(handler, message: Message, data):
+    if cfg("maintenance") and not is_admin(message.from_user.id):
+        await message.answer("🛠 Бот на тех. работах. Заходи позже!"); return
+    return await handler(message, data)
+
+@dp.callback_query.middleware()
+async def mw_c(handler, call: CallbackQuery, data):
+    if cfg("maintenance") and not is_admin(call.from_user.id):
+        await call.answer("🛠 Тех. работы", show_alert=True); return
+    return await handler(call, data)
+
+# ─────────── MENU RENDERERS ───────────
+async def show_main(t):
+    u = get_u(t.from_user.id); rk, nx, pct = rank(u["xp"])
+    lines = [f"🪙 Баланс: {u['coins']} 🪙", f"⭐ XP: {u['xp']} ({rk})", f"🏆 В Сокровищнице: {len(u['vault'])} наград", f"📢 Канал: t.me/{CHANNEL} | {SERVER}"]
+    await send_card(t, "ENERGY WORLD", f"Привет, {u['nick'] or 'Игрок'}! Забирай награды и врывайся в игру.", lines, kb_main(), (75, 135, 255), (pct, f"Ранг: {rk}" + (f" → {nx} XP" if nx else " MAX")), "mc.enwo.ru • www.enwo.ru • t.me/enworu")
+
+async def show_profile(t):
+    u = get_u(t.from_user.id); rk, nx, pct = rank(u["xp"]); st = u["stats"]
+    lines = [
+        f"🎮 Ник: {u['nick'] or 'не привязан'}", f"🪙 Монеты: {u['coins']} | ⭐ XP: {u['xp']}",
+        f"🔥 Стрик: {u['streak']} дн. | 🏆 В хранилище: {len(u['vault'])}",
+        f"🎯 Побед: {st.get('wins',0)} | 📦 Кейсов: {st.get('cases',0)} | 🐉 Боссов: {st.get('boss_kills',0)}",
+        f"👥 Рефералов: {u.get('ref_count',0)}",
+        f"🔗 Твоя ссылка: t.me/{BOT_USERNAME}?start=ref_{u['tg_id']}",
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎁 Ежедневно", callback_data="daily"), InlineKeyboardButton(text="🔗 Сменить ник", callback_data="link")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+    await send_card(t, "ПРОФИЛЬ ИГРОКА", f"Ранг: {rk}", lines, kb, (80, 200, 150), (pct, rk + (f" → {nx} XP" if nx else " MAX")), f"t.me/{CHANNEL} • {SITE}")
+
+async def show_cases(t):
+    daily, cases = get_pools()
+    lines = [
+        f"⛏ Шахтёрский — {cfg('case_common')} 🪙",
+        f"🔮 Эпический — {cfg('case_epic')} 🪙",
+        f"🔥 Легендарный — {cfg('case_legend')} 🪙",
+        "Внутри: алмазы, изумруды, элитры, тотемы, незерит, монеты и XP!",
+    ]
+    await send_card(t, "📦 КЕЙСЫ ENERGYWORLD", "Открывай кейсы и пополняй Эндер-Сокровищницу", lines, kb_cases(), (255, 140, 60), mode="case", extra={"label": "Выбери кейс ниже"})
+
+async def show_daily(t):
+    uid = t.from_user.id; u = get_u(uid); now = datetime.now()
+    last = datetime.fromisoformat(u["last_daily"]) if u.get("last_daily") else None
+    claimed = bool(last and now - last < timedelta(hours=24))
+    if claimed:
+        left = timedelta(hours=24) - (now - last); h, rem = divmod(int(left.total_seconds()), 3600)
+        await send_card(t, "ЕЖЕДНЕВНЫЙ СУНДУК", f"Серия {u['streak']}/7 • уже получено", [f"⏳ Следующий через {h}ч {rem//60}м"], kb_back(), (240, 180, 60), mode="daily", extra={"streak": u["streak"], "claimed": True})
         return
-    update_user(m.from_user.id, mc_nick=nick)
-    await state.clear()
-    await m.answer(f"✅ Ник *{nick}* привязан!", reply_markup=main_kb(), parse_mode="Markdown")
+    if last and now - last > timedelta(hours=48): u["streak"] = 0
+    streak = min(7, u.get("streak", 0) + 1)
+    base = int(cfg("daily_base")); coins = int(base * (1 + 0.25 * (streak - 1)))
+    u["coins"] += coins; u["xp"] += 100; u["streak"] = streak; u["last_daily"] = now.isoformat()
+    q = get_quests(u); q["prog"]["daily"] = q["prog"].get("daily", 0) + 1
+    lines = [f"🪙 +{coins} монет", f"⭐ +100 XP"]
+    if streak in DAILY_ITEMS:
+        it, amt, lb = DAILY_ITEMS[streak]
+        u["vault"].append({"type": "item", "item": it, "amount": amt, "label": lb}); lines.append(f"🎁 +{lb} → в Сокровищницу")
+    save_u(uid, u)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏆 Открыть Сокровищницу", callback_data="vault")], [InlineKeyboardButton(text="🎮 В игры", callback_data="games"), InlineKeyboardButton(text="🔙 Меню", callback_data="main_menu")]])
+    await send_card(t, "🎁 СУНДУК ОТКРЫТ!", f"День {streak} из 7 • Награда получена", lines, kb, (245, 185, 55), mode="daily", extra={"streak": streak, "claimed": False})
 
-@dp.callback_query(F.data == "balance")
-async def balance(c: CallbackQuery):
-    u = get_user(c.from_user.id)
-    await c.message.answer(
-        f"🪙 Монеты: *{u['coins']}*\n🎮 Ник: *{u['mc_nick'] or 'не привязан'}*",
-        reply_markup=back_kb(),
-        parse_mode="Markdown",
-    )
+async def show_quests(t):
+    uid = t.from_user.id; u = get_u(uid); q = get_quests(u); save_u(uid, u)
+    lines, kb_rows = [], []
+    for k, title, tgt, rc, rx in QUEST_DEFS:
+        pr = q["prog"].get(k, 0); done = k in q["claimed"]
+        lines.append(f"{title} — {'✅ Получено' if done else f'{min(pr,tgt)}/{tgt}'} (+{rc}🪙, +{rx}XP)")
+        if pr >= tgt and not done: kb_rows.append([InlineKeyboardButton(text=f"✅ Забрать: {title}", callback_data=f"qclaim_{k}")])
+    kb_rows.append([InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")])
+    await send_card(t, "🗡 ЕЖЕДНЕВНЫЕ КВЕСТЫ", "Выполняй задания, подпишись на @enworu и забирай награды!", lines, InlineKeyboardMarkup(inline_keyboard=kb_rows), (255, 105, 160), footer="Сброс каждый день • @enworu")
+
+async def show_vault(t):
+    uid = t.from_user.id; u = get_u(uid); items = u["vault"]
+    if not items:
+        lines = ["Пока пусто!", "Открывай кейсы, играй в игры, забирай ежедневку и подписку на @enworu."]
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 В игры", callback_data="games"), InlineKeyboardButton(text="📦 Кейсы", callback_data="cases")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+        await send_card(t, "🏆 ЭНДЕР-СОКРОВИЩНИЦА", "Тут появятся твои награды для Minecraft", lines, kb, (160, 90, 255)); return
+    lines = [f"{i+1}. {x.get('label', x.get('item', 'Награда'))}" for i, x in enumerate(items[:10])]
+    if len(items) > 10: lines.append(f"...и ещё {len(items)-10}")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"📥 Забрать всё в Minecraft ({len(items)})", callback_data="vault_claim")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+    await send_card(t, "🏆 ЭНДЕР-СОКРОВИЩНИЦА", f"Наград готово к выдаче: {len(items)} • Ник: {u['nick'] or 'не привязан'}", lines, kb, (160, 90, 255), footer=f"{SERVER} • t.me/{CHANNEL}")
+
+# ─────────── START & LINK ───────────
+@dp.message(Command("start"))
+async def cmd_start(m: Message):
+    uid = m.from_user.id; u = get_u(uid)
+    arg = (m.text or "").split(maxsplit=1)
+    if len(arg) > 1 and arg[1].startswith("ref_"):
+        try: ref = int(arg[1][4:])
+        except Exception: ref = 0
+        if ref and ref != uid and not u.get("ref_by"):
+            u["ref_by"] = ref; u["coins"] += 75; save_u(uid, u)
+            ru = get_u(ref); ru["coins"] += 75; ru["ref_count"] = ru.get("ref_count", 0) + 1; save_u(ref, ru)
+    await m.answer("🏴‍☠️ <b>Добро пожаловать в ENERGY WORLD!</b>\nМеню управления — кнопки снизу 👇", reply_markup=bottom_kb(uid), parse_mode="HTML")
+    await show_main(m)
+
+@dp.callback_query(F.data == "main_menu")
+async def cb_main(c: CallbackQuery):
     await c.answer()
+    await show_main(c)
+
+@dp.callback_query(F.data == "profile")
+async def cb_profile(c: CallbackQuery):
+    await c.answer(); await show_profile(c)
+
+@dp.callback_query(F.data == "games")
+async def cb_games(c: CallbackQuery):
+    await c.answer()
+    lines = ["⛏ Шахта Дракона — множитель до x5!", "🐉 Битва с Боссом — рейд с дропом в Сокровищницу", "🎰 Колесо Фортуны — до x5", "🧠 Викторина Minecraft — 3 вопроса"]
+    await send_card(c, "🎮 ИГРОВОЙ ЦЕНТР", "Выбирай режим и забирай награды", lines, kb_games(), (110, 100, 255))
+
+@dp.callback_query(F.data == "cases")
+async def cb_cases(c: CallbackQuery):
+    await c.answer(); await show_cases(c)
 
 @dp.callback_query(F.data == "daily")
-async def daily(c: CallbackQuery):
-    u = get_user(c.from_user.id)
-    now = datetime.now()
-    last = datetime.fromisoformat(u["last_daily"]) if u["last_daily"] else None
-    if last and now - last < timedelta(hours=24):
-        left = timedelta(hours=24) - (now - last)
-        h, rem = divmod(int(left.total_seconds()), 3600)
-        await c.message.answer(
-            f"⏳ Сундук через *{h}ч {rem//60}м*.",
-            reply_markup=back_kb(),
-            parse_mode="Markdown",
-        )
-        await c.answer()
-        return
-    reward = pick_weighted(DAILY_REWARDS)
-    update_user(c.from_user.id, last_daily=now.isoformat())
-    vault_add(c.from_user.id, reward)
-    await c.message.answer(
-        f"🎁 Выпало: *{reward['label']}*\n→ в Сокровищницу.",
-        reply_markup=back_kb(),
-        parse_mode="Markdown",
-    )
-    await c.answer()
+async def cb_daily(c: CallbackQuery):
+    await c.answer(); await show_daily(c)
 
-@dp.callback_query(F.data == "game")
-async def game(c: CallbackQuery):
-    u = get_user(c.from_user.id)
-    now = datetime.now()
-    last = datetime.fromisoformat(u["last_game"]) if u["last_game"] else None
-    if last and now - last < timedelta(minutes=10):
-        left = timedelta(minutes=10) - (now - last)
-        await c.message.answer(
-            f"⏳ Через *{int(left.total_seconds())} сек.*",
-            reply_markup=back_kb(),
-            parse_mode="Markdown",
-        )
-        await c.answer()
-        return
-    update_user(c.from_user.id, last_game=now.isoformat())
-    if random.random() < 0.5:
-        vault_add(c.from_user.id, {"type": "coins", "amount": 30, "label": "🪙 30 монет"})
-        await c.message.answer(
-            "🎲 *Победа!* 🪙 30 монет → в Сокровищницу.",
-            reply_markup=back_kb(),
-            parse_mode="Markdown",
-        )
-    else:
-        await c.message.answer("🎲 Мимо. Через 10 минут снова.", reply_markup=back_kb())
-    await c.answer()
-
-@dp.callback_query(F.data == "case")
-async def case(c: CallbackQuery):
-    u = get_user(c.from_user.id)
-    if u["coins"] < 50:
-        await c.message.answer("❌ Нужно 50 🪙.", reply_markup=back_kb())
-        await c.answer()
-        return
-    reward = pick_weighted(CASE_REWARDS)
-    update_user(c.from_user.id, coins=u["coins"] - 50)
-    vault_add(c.from_user.id, reward)
-    await c.message.answer(
-        f"📦 Выпало: *{reward['label']}*\n→ в Сокровищницу.",
-        reply_markup=back_kb(),
-        parse_mode="Markdown",
-    )
-    await c.answer()
+@dp.callback_query(F.data == "quests")
+async def cb_quests(c: CallbackQuery):
+    await c.answer(); await show_quests(c)
 
 @dp.callback_query(F.data == "vault")
-async def vault(c: CallbackQuery):
-    u = get_user(c.from_user.id)
-    items = json.loads(u["vault"] or "[]")
-    if not items:
-        await c.message.answer("🏆 Сокровищница пуста.", reply_markup=back_kb())
-        await c.answer()
+async def cb_vault(c: CallbackQuery):
+    await c.answer(); await show_vault(c)
+
+@dp.callback_query(F.data == "link")
+async def cb_link(c: CallbackQuery, state: FSMContext):
+    await c.message.answer("🔗 Введи Minecraft-ник (латиница/цифры/_, до 16 символов):", reply_markup=kb_back())
+    await state.set_state(NickFSM.wait); await c.answer()
+
+@dp.message(NickFSM.wait)
+async def msg_nick(m: Message, state: FSMContext):
+    nick = (m.text or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", nick):
+        await m.answer("❌ Только латиница/цифры/_, 3–16 символов. Попробуй ещё:"); return
+    u = get_u(m.from_user.id); u["nick"] = nick; save_u(m.from_user.id, u)
+    await state.clear()
+    await m.answer(f"✅ Ник <b>{html.escape(nick)}</b> привязан!", reply_markup=bottom_kb(m.from_user.id), parse_mode="HTML")
+
+# ─────────── CASES ───────────
+@dp.callback_query(F.data.startswith("case_"))
+async def cb_case_open(c: CallbackQuery):
+    tier = c.data.split("_", 1)[1]
+    if tier not in ("common", "epic", "legend"):
+        await c.answer(); return
+    uid = c.from_user.id; u = get_u(uid); price = int(cfg(f"case_{tier}"))
+    if u["coins"] < price:
+        await c.answer(f"Не хватает {price - u['coins']} 🪙", show_alert=True); return
+    _, cases = get_pools(); pool = cases[tier]; rw = pick_w(pool)
+    u["coins"] -= price; grant(u, dict(rw)); st = u["stats"]; st["cases"] = st.get("cases", 0) + 1; u["stats"] = st
+    q = get_quests(u); q["prog"]["cases"] = q["prog"].get("cases", 0) + 1
+    save_u(uid, u)
+    acc = {"common": (90, 160, 255), "epic": (180, 90, 255), "legend": (255, 140, 40)}[tier]
+    names = {"common": "⛏ ШАХТЁРСКИЙ КЕЙС", "epic": "🔮 ЭПИЧЕСКИЙ КЕЙС", "legend": "🔥 ЛЕГЕНДАРНЫЙ КЕЙС"}
+    lines = [f"Выпало: {rw.get('label')}", f"Списано: {price} 🪙"]
+    if rw.get("type") in ("item", "xp"): lines.append("Награда в Эндер-Сокровищнице!")
+    else: lines.append("Награда зачислена сразу!")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📦 Открыть ещё", callback_data="cases"), InlineKeyboardButton(text="🏆 Сокровищница", callback_data="vault")], [InlineKeyboardButton(text="🔙 Меню", callback_data="main_menu")]])
+    await c.answer("Кейс открыт!")
+    await send_card(c, names[tier], f"Поздравляем, {u['nick'] or 'игрок'}!", lines, kb, acc, mode="case", extra={"label": rw.get("label", "")})
+
+# ─────────── VAULT CLAIM ───────────
+@dp.callback_query(F.data == "vault_claim")
+async def cb_vault_claim(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid)
+    if not u.get("nick"):
+        await c.answer("Сначала привяжи ник!", show_alert=True); return
+    if not u["vault"]:
+        await c.answer("Сокровищница пуста", show_alert=True); return
+    lines, left, coins_add = ["📦 <b>Выдано в Minecraft:</b>"], [], 0
+    nick = u["nick"]
+    for rw in u["vault"]:
+        t = rw.get("type", "item")
+        if t == "item":
+            res = await rcon(f"give {nick} {rw.get('item')} {int(rw.get('amount', 1))}")
+            lines.append(f"✅ {rw.get('label', rw.get('item'))}")
+        elif t == "xp":
+            res = await rcon(f"xp add {nick} {int(rw.get('points', 0))} points")
+            lines.append(f"✅ {rw.get('label', 'XP')}")
+        elif t == "coins":
+            coins_add += int(rw.get("amount", 0)); lines.append(f"🪙 {rw.get('label')} → на баланс бота")
+        else: res = ""
+    if coins_add: u["coins"] += coins_add
+    if cfg("announce_rcon"): await rcon(f"say [EnergyWorld] {nick} забрал(а) награды из Сокровищницы!")
+    u["vault"] = []; save_u(uid, u)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎮 В игры", callback_data="games"), InlineKeyboardButton(text="🔙 Меню", callback_data="main_menu")]])
+    await c.answer("Выдано в Minecraft!")
+    await send_card(c, "📥 НАГРАДЫ ВЫДАНЫ!", f"Игрок {nick} • {SERVER}", lines, kb, (70, 220, 130), footer=f"t.me/{CHANNEL}")
+
+# ─────────── MINES ───────────
+MULTS = [1.0, 1.25, 1.6, 2.1, 2.8, 3.8, 5.0]
+
+@dp.callback_query(F.data == "mines_menu")
+async def cb_mines_menu(c: CallbackQuery):
+    u = get_u(c.from_user.id); bet = max(10, min(u.get("bet", 25), u["coins"] or 10))
+    await c.answer()
+    lines = [f"Ставка: {bet} 🪙", "На поле 3x3 спрятаны TNT. Открывай SAFE-блоки и множь ставку!", "Множители: " + " → ".join(f"x{x}" for x in MULTS[1:])]
+    await send_card(c, "⛏ ШАХТА ДРАКОНА", "Настрой ставку и начни спуск", lines, kb_mines_bet(bet), (75, 220, 140))
+
+@dp.callback_query(F.data.in_({"mb_m", "mb_p"}))
+async def cb_mines_bet(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); u["bet"] = max(10, min(u.get("bet", 25) + (-10 if c.data == "mb_m" else 10), max(10, u["coins"])))
+    save_u(uid, u); await c.answer(f"Ставка: {u['bet']} 🪙")
+    lines = [f"Ставка: {u['bet']} 🪙", "Нажми «НАЧАТЬ СПУСК»!"]
+    await send_card(c, "⛏ ШАХТА ДРАКОНА", "Настрой ставку", lines, kb_mines_bet(u["bet"]), (75, 220, 140))
+
+@dp.callback_query(F.data == "mines_start")
+async def cb_mines_start(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); bet = max(10, min(u.get("bet", 25), u["coins"]))
+    if u["coins"] < 10:
+        await c.answer("Минимум 10 🪙", show_alert=True); return
+    u["coins"] -= bet; tnt = max(1, min(5, int(cfg("mines_tnt"))))
+    mines = random.sample(range(9), tnt)
+    g = {"type": "mines", "bet": bet, "mines": mines, "opened": [], "mult": 1.0}
+    u["game"] = g; st = u["stats"]; st["games"] = st.get("games", 0) + 1; u["stats"] = st
+    q = get_quests(u); q["prog"]["games"] = q["prog"].get("games", 0) + 1
+    save_u(uid, u)
+    await c.answer("Спуск начат!")
+    await send_card(c, "⛏ ШАХТА ДРАКОНА", f"Ставка: {bet} 🪙 • Открыто: 0/{9-tnt}", [f"Множитель: x1.00", "Осторожно, TNT!"], kb_mines_grid(g), (75, 220, 140), mode="mines", extra={"opened": [], "mines": mines, "bust": False, "bet": bet, "mult": 1.0})
+
+@dp.callback_query(F.data.startswith("mines_pick_"))
+async def cb_mines_pick(c: CallbackQuery):
+    idx = int(c.data.rsplit("_", 1)[1]); uid = c.from_user.id; u = get_u(uid); g = u.get("game") or {}
+    if g.get("type") != "mines":
+        await c.answer("Игра не активна", show_alert=True); return
+    if idx in g["opened"]:
+        await c.answer("Уже открыто"); return
+    if idx in g["mines"]:
+        u["game"] = {}; st = u["stats"]; st["mines_loss"] = st.get("mines_loss", 0) + 1; u["stats"] = st; save_u(uid, u)
+        await c.answer("💥 БУМ! Ты попал на TNT!", show_alert=True)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔁 Ещё раз", callback_data="mines_menu")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+        await send_card(c, "💥 ВЗРЫВ!", f"Ты потерял ставку {g['bet']} 🪙", [f"Попался TNT на блоке {idx+1}", "Попробуй ещё раз!"], kb, (240, 70, 80), mode="mines", extra={"opened": g["opened"], "mines": g["mines"], "bust": True, "bet": g["bet"], "mult": g["mult"]})
         return
-    lines = ["🏆 *Сокровищница*\n"] + [f"{i}. {it['label']}" for i, it in enumerate(items, 1)]
-    await c.message.answer(
-        "\n".join(lines),
-        reply_markup=vault_kb(len(items)),
-        parse_mode="Markdown",
-    )
+    g["opened"].append(idx); g["mult"] = MULTS[min(len(g["opened"]), len(MULTS)-1)]
+    safe_count = 9 - len(g["mines"])
+    if len(g["opened"]) >= safe_count:
+        win = int(g["bet"] * g["mult"]); u["coins"] += win; u["xp"] += 150
+        st = u["stats"]; st["wins"] = st.get("wins", 0) + 1; st["mines_win"] = st.get("mines_win", 0) + 1; u["stats"] = st
+        q = get_quests(u); q["prog"]["mines"] = q["prog"].get("mines", 0) + 1
+        u["game"] = {}; save_u(uid, u)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔁 Играть снова", callback_data="mines_menu")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+        await c.answer("🏆 ИДЕАЛЬНАЯ ШАХТА!")
+        await send_card(c, "🏆 ИДЕАЛЬНАЯ ШАХТА!", f"Ты открыл все SAFE-блоки!", [f"💰 Выигрыш: +{win} 🪙 (x{g['mult']:.2f})", "⭐ +150 XP"], kb, (75, 230, 150), mode="mines", extra={"opened": g["opened"], "mines": g["mines"], "bust": False, "bet": g["bet"], "mult": g["mult"]})
+        return
+    u["game"] = g; save_u(uid, u)
+    await c.answer(f"Безопасно! Множитель x{g['mult']:.2f}")
+    pot = int(g["bet"] * g["mult"])
+    await send_card(c, "⛏ ШАХТА ДРАКОНА", f"Открыто: {len(g['opened'])}/{safe_count} • Множитель: x{g['mult']:.2f}", [f"Можно забрать: {pot} 🪙", "Продолжай или забирай!"], kb_mines_grid(g), (75, 220, 140), mode="mines", extra={"opened": g["opened"], "mines": g["mines"], "bust": False, "bet": g["bet"], "mult": g["mult"]})
+
+@dp.callback_query(F.data == "mines_cash")
+async def cb_mines_cash(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); g = u.get("game") or {}
+    if g.get("type") != "mines":
+        await c.answer("Нет активной игры", show_alert=True); return
+    win = int(g["bet"] * g["mult"]); u["coins"] += win; u["xp"] += 100
+    st = u["stats"]; st["wins"] = st.get("wins", 0) + 1; st["mines_win"] = st.get("mines_win", 0) + 1; u["stats"] = st
+    q = get_quests(u); q["prog"]["mines"] = q["prog"].get("mines", 0) + 1
+    u["game"] = {}; save_u(uid, u)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔁 Ещё раунд", callback_data="mines_menu")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+    await c.answer(f"Забрано +{win} 🪙")
+    await send_card(c, "💰 ВЫИГРЫШ ЗАБРАН!", f"Шахта Дракона пройдена", [f"🪙 +{win} монет (x{g['mult']:.2f})", "⭐ +100 XP"], kb, (255, 200, 70), mode="mines", extra={"opened": g["opened"], "mines": g["mines"], "bust": False, "bet": g["bet"], "mult": g["mult"]})
+
+# ─────────── BOSS ───────────
+BOSSES = [("Эндер-Дракон 🐉", 420), ("Иссушитель 💀", 500), ("Варден 🌑", 620)]
+
+async def boss_view(t, g):
+    lines = [f"Урон: {g.get('dmg',0)} • Ходов: {g.get('turns',0)}", f"HP: {max(0,g.get('hp',0))}/{g.get('max_hp',1)}"]
+    await send_card(t, f"🐉 РЕЙД: {clean(g.get('name',''))}", clean(g.get("log", "Бей босса!")), lines, kb_boss(), (235, 75, 95), mode="boss", extra=g)
+
+@dp.callback_query(F.data == "boss_start")
+async def cb_boss_start(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); g = u.get("game") or {}
+    if not (g.get("type") == "boss" and g.get("hp", 0) > 0 and g.get("turns", 0) > 0):
+        name, hp = random.choice(BOSSES); turns = int(cfg("boss_turns"))
+        g = {"type": "boss", "name": name, "hp": hp, "max_hp": hp, "turns": turns, "dmg": 0, "log": "Рейд начался! Атакуй босса!"}
+        u["game"] = g; save_u(uid, u)
+    await c.answer(); await boss_view(c, g)
+
+@dp.callback_query(F.data.in_({"boss_normal", "boss_crit", "boss_fury"}))
+async def cb_boss_hit(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); g = u.get("game") or {}
+    if g.get("type") != "boss" or g.get("hp", 0) <= 0 or g.get("turns", 0) <= 0:
+        await c.answer("Рейд завершён", show_alert=True); return
+    kind = c.data.split("_", 1)[1]
+    if kind == "normal": dmg = random.randint(18, 36); g["log"] = f"⚔️ Обычный удар: -{dmg} HP"
+    elif kind == "crit":
+        if random.random() < 0.35: dmg = random.randint(60, 95); g["log"] = f"💥 КРИТ! -{dmg} HP"
+        else: dmg = random.randint(12, 22); g["log"] = f"💥 Крит не прошёл: -{dmg} HP"
+    else:
+        if u["coins"] < 40: await c.answer("Нужно 40 🪙 для Ярости", show_alert=True); return
+        u["coins"] -= 40; dmg = random.randint(95, 145); g["log"] = f"⚡ ЯРОСТЬ! -{dmg} HP (-40 🪙)"
+    g["hp"] -= dmg; g["dmg"] = g.get("dmg", 0) + dmg; g["turns"] -= 1
+    if g["hp"] <= 0:
+        rew = max(80, g["dmg"] // 2) + 120; u["coins"] += rew; u["xp"] += 250
+        u["vault"].append({"type": "item", "item": "minecraft:diamond", "amount": random.randint(2, 5), "label": "💎 Алмазы за босса"})
+        st = u["stats"]; st["wins"] = st.get("wins", 0) + 1; st["boss_kills"] = st.get("boss_kills", 0) + 1; u["stats"] = st
+        q = get_quests(u); q["prog"]["games"] = q["prog"].get("games", 0) + 1; q["prog"]["mines"] = q["prog"].get("mines", 0) + 1
+        u["game"] = {}; save_u(uid, u)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔁 Новый рейд", callback_data="boss_start")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+        await c.answer("🏆 БОСС ПОВЕРЖЕН!")
+        await send_card(c, "🏆 БОСС ПОВЕРЖЕН!", clean(g["name"]), [f"⚔️ Урон: {g['dmg']}", f"🪙 +{rew} монет", "💎 Алмазы в Сокровищницу", "⭐ +250 XP"], kb, (255, 190, 70)); return
+    if g["turns"] <= 0:
+        rew = max(30, g["dmg"] // 4); u["coins"] += rew; u["xp"] += 100
+        q = get_quests(u); q["prog"]["games"] = q["prog"].get("games", 0) + 1
+        u["game"] = {}; save_u(uid, u)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔁 Ещё рейд", callback_data="boss_start")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+        await c.answer("Рейд окончен")
+        await send_card(c, "🏳 РЕЙД ЗАВЕРШЁН", f"{clean(g['name'])} выжил", [f"⚔️ Урон: {g['dmg']}", f"🪙 Утешительно: +{rew} монет"], kb, (180, 90, 110)); return
+    u["game"] = g; save_u(uid, u)
+    await c.answer(g["log"])
+    await boss_view(c, g)
+
+@dp.callback_query(F.data == "boss_finish")
+async def cb_boss_fin(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); g = u.get("game") or {}
+    if g.get("type") != "boss": await c.answer(); return
+    rew = max(20, g.get("dmg", 0) // 4); u["coins"] += rew; u["game"] = {}; save_u(uid, u)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔁 Новый рейд", callback_data="boss_start")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+    await c.answer(f"+{rew} 🪙")
+    await send_card(c, "🏳 РЕЙД ЗАВЕРШЁН", "Ты отступил", [f"⚔️ Урон: {g.get('dmg',0)}", f"🪙 +{rew} монет"], kb, (180, 120, 80))
+
+# ─────────── WHEEL ───────────
+ROUL_SEGS = [0, 0.5, 1, 2, 3, 5]
+ROUL_W = [18, 20, 25, 18, 12, 7]
+
+@dp.callback_query(F.data == "roul_menu")
+async def cb_roul_menu(c: CallbackQuery):
+    u = get_u(c.from_user.id); bet = max(10, min(u.get("bet", 25), u["coins"] or 10))
+    await c.answer()
+    await send_card(c, "🎰 КОЛЕСО ФОРТУНЫ", "Крути колесо и умножай ставку!", [f"Ставка: {bet} 🪙", "Сектора: x0, x0.5, x1, x2, x3, x5"], kb_roul(bet), (255, 170, 60), mode="wheel", extra={"segs": ROUL_SEGS, "res_idx": 2})
+
+@dp.callback_query(F.data.in_({"rb_m", "rb_p"}))
+async def cb_roul_bet(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); u["bet"] = max(10, min(u.get("bet", 25) + (-10 if c.data == "rb_m" else 10), max(10, u["coins"])))
+    save_u(uid, u); await c.answer(f"Ставка: {u['bet']} 🪙")
+    await send_card(c, "🎰 КОЛЕСО ФОРТУНЫ", "Ставка изменена", [f"Ставка: {u['bet']} 🪙", "Жми КРУТИТЬ!"], kb_roul(u["bet"]), (255, 170, 60), mode="wheel", extra={"segs": ROUL_SEGS, "res_idx": 2})
+
+@dp.callback_query(F.data == "roul_spin")
+async def cb_roul_spin(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid); bet = max(10, min(u.get("bet", 25), u["coins"]))
+    if u["coins"] < 10: await c.answer("Минимум 10 🪙", show_alert=True); return
+    u["coins"] -= bet
+    tot = sum(ROUL_W); r = random.uniform(0, tot); up = 0; idx = 0
+    for i, w in enumerate(ROUL_W):
+        if up + w >= r: idx = i; break
+        up += w
+    mult = ROUL_SEGS[idx]; win = int(bet * mult); u["coins"] += win; u["xp"] += 80
+    st = u["stats"]; st["games"] = st.get("games", 0) + 1; st["wins"] = st.get("wins", 0) + (1 if win >= bet else 0); u["stats"] = st
+    q = get_quests(u); q["prog"]["games"] = q["prog"].get("games", 0) + 1
+    if mult >= 3: q["prog"]["mines"] = q["prog"].get("mines", 0) + 1
+    save_u(uid, u)
+    await c.answer(f"Выпало x{mult:g}!")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔁 Крутить ещё", callback_data="roul_spin"), InlineKeyboardButton(text="⚙️ Ставка", callback_data="roul_menu")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+    lines = [f"Ставка: {bet} 🪙 • Выпало: x{mult:g}", f"💰 Выигрыш: {win} 🪙 (+{win - bet if win>=bet else win-bet})", "⭐ +80 XP"]
+    await send_card(c, "🎰 КОЛЕСО ФОРТУНЫ", f"Сектор x{mult:g}!", lines, kb, (255, 170, 60), mode="wheel", extra={"segs": ROUL_SEGS, "res_idx": idx})
+
+# ─────────── QUIZ ───────────
+QUIZ = [
+    ("Сколько алмазов на алмазный меч?", ["1","2","3","4"], 1),
+    ("Кто взрывается рядом с игроком?", ["Зомби","Крипер","Скелет","Паук"], 1),
+    ("Из чего делают незеритовый слиток?", ["Алмаз+золото","Обломок+золото","Обломок+железо","Уголь+лава"], 1),
+    ("Макс. высота мира 1.18+?", ["128","256","320","384"], 2),
+    ("Кто призывает молнии в грозу?", ["Скелет","Ведьма","Крипер","Дракон"], 2),
+    ("Сколько сердец у игрока?", ["5","10","15","20"], 1),
+    ("Чем приручить волка?", ["Мясо","Кости","Рыба","Хлеб"], 1),
+    ("Что даёт Спешка?", ["Быстрее копать","Быстрее бегать","Больше урона","Меньше голода"], 0),
+    ("Родина Эндермена?", ["Незер","Край","Overworld","Атмосфера"], 1),
+    ("Сколько обсидиана нужно для портала (мин.)?", ["8","10","12","14"], 1),
+    ("Чем добыть обсидиан?", ["Железная кирка","Алмазная кирка","Каменная кирка","Золотая кирка"], 1),
+    ("Что лечит от яда?", ["Молоко","Вода","Золотое яблоко","Хлеб"], 0),
+]
+
+async def quiz_view(t, g):
+    step = g["step"]; q, opts, _ = g["questions"][step]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"{chr(65+i)}) {o}", callback_data=f"quiz_ans_{i}")] for i, o in enumerate(opts)] + [[InlineKeyboardButton(text="🏳 Выйти", callback_data="games")]])
+    await send_card(t, f"🧠 ВИКТОРИНА • Вопрос {step+1}/3", q, [f"Счёт: {g['score']}/3", "Выбери правильный ответ"], kb, (100, 180, 255))
+
+@dp.callback_query(F.data == "quiz_start")
+async def cb_quiz_start(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid)
+    g = {"type": "quiz", "questions": random.sample(QUIZ, 3), "step": 0, "score": 0}
+    u["game"] = g; save_u(uid, u); await c.answer(); await quiz_view(c, g)
+
+@dp.callback_query(F.data.startswith("quiz_ans_"))
+async def cb_quiz_ans(c: CallbackQuery):
+    idx = int(c.data.rsplit("_", 1)[1]); uid = c.from_user.id; u = get_u(uid); g = u.get("game") or {}
+    if g.get("type") != "quiz": await c.answer("Викторина не активна", show_alert=True); return
+    step = g["step"]; q, opts, corr = g["questions"][step]
+    if idx == corr: g["score"] += 1; await c.answer("✅ Верно!")
+    else: await c.answer(f"❌ Неверно! Правильно: {opts[corr]}", show_alert=True)
+    g["step"] += 1
+    if g["step"] >= 3:
+        sc = g["score"]; rew = int(cfg("quiz_reward")) * max(1, sc); u["coins"] += rew; u["xp"] += sc * 150
+        st = u["stats"]; st["wins"] = st.get("wins", 0) + sc; st["games"] = st.get("games", 0) + 1; u["stats"] = st
+        qst = get_quests(u); qst["prog"]["games"] = qst["prog"].get("games", 0) + 1
+        u["game"] = {}; save_u(uid, u)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🧠 Ещё раз", callback_data="quiz_start")], [InlineKeyboardButton(text="🔙 К играм", callback_data="games")]])
+        await send_card(c, "🧠 ВИКТОРИНА ЗАВЕРШЕНА!", f"Правильных: {sc}/3", [f"🪙 +{rew} монет", f"⭐ +{sc*150} XP"], kb, (100, 180, 255)); return
+    u["game"] = g; save_u(uid, u); await quiz_view(c, g)
+
+# ─────────── QUESTS CLAIM ───────────
+@dp.callback_query(F.data.startswith("qclaim_"))
+async def cb_qclaim(c: CallbackQuery):
+    key = c.data.split("_", 1)[1]; uid = c.from_user.id; u = get_u(uid); q = get_quests(u)
+    d = {k: (ttl, tg, rc, rx) for k, ttl, tg, rc, rx in QUEST_DEFS}.get(key)
+    if not d: await c.answer(); return
+    ttl, tgt, rc, rx = d
+    if q["prog"].get(key, 0) < tgt or key in q["claimed"]:
+        await c.answer("Квест ещё не выполнен", show_alert=True); return
+    q["claimed"].append(key); u["coins"] += rc; u["xp"] += rx; save_u(uid, u)
+    await c.answer(f"Награда: +{rc} 🪙, +{rx} XP!")
+    await show_quests(c)
+
+# ─────────── CHANNEL SUB ───────────
+async def check_sub(uid):
+    try:
+        m = await bot.get_chat_member(f"@{CHANNEL}", uid)
+        return m.status in ("creator", "administrator", "member") or (m.status == "restricted" and bool(getattr(m, "is_member", False)))
+    except Exception as e:
+        print("[SUB CHECK]", e); return None
+
+@dp.callback_query(F.data.in_({"sub_check", "sub_manual"}))
+async def cb_sub_check(c: CallbackQuery):
+    uid = c.from_user.id; u = get_u(uid)
+    if u.get("sub_bonus"):
+        await c.answer("Бонус за подписку уже получен ✅", show_alert=True); return
+    ok = await check_sub(uid)
+    if ok is False:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Подписаться на @enworu", url=CHANNEL_URL)], [InlineKeyboardButton(text="🔄 Проверить снова", callback_data="sub_check")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+        await c.answer("Ты ещё не подписан!", show_alert=True)
+        await c.message.answer("📢 Подпишись на канал <b>@enworu</b>, затем нажми «Проверить снова»!", reply_markup=kb, parse_mode="HTML"); return
+    if ok is None and c.data == "sub_check":
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Открыть @enworu", url=CHANNEL_URL)], [InlineKeyboardButton(text="✅ Я подписался (подтвердить)", callback_data="sub_manual")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+        await c.answer("Нужна ручная проверка")
+        await c.message.answer("Бот не смог проверить подписку автоматически (нужно выдать боту права админа в @enworu).\n\nОткрой канал, подпишись и нажми «Я подписался».", reply_markup=kb); return
+    bonus, item, amt = int(cfg("channel_bonus")), cfg("channel_item"), int(cfg("channel_amt"))
+    u["sub_bonus"] = 1; u["coins"] += bonus; u["xp"] += 200; u["vault"].append({"type": "item", "item": item, "amount": amt, "label": f"🎁 Бонус за @{CHANNEL}"})
+    q = get_quests(u); q["prog"]["sub"] = q["prog"].get("sub", 0) + 1
+    save_u(uid, u)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🏆 Сокровищница", callback_data="vault")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+    await c.answer("Подписка подтверждена! Бонус выдан!")
+    await send_card(c, "📢 СПАСИБО ЗА ПОДПИСКУ!", f"Канал @{CHANNEL}", [f"🪙 +{bonus} монет", f"🎁 +{item} x{amt} → в Сокровищницу", "⭐ +200 XP"], kb, (70, 170, 255), footer=f"t.me/{CHANNEL} • {SERVER}")
+
+# ─────────── PROMO / HELP ───────────
+@dp.message(Command("promo"))
+async def cmd_promo(m: Message):
+    parts = (m.text or "").split(maxsplit=1)
+    if len(parts) < 2: await m.answer("Использование: <code>/promo КОД</code>", parse_mode="HTML"); return
+    code = parts[1].strip().upper(); uid = m.from_user.id
+    with db() as c:
+        pr = c.execute("SELECT * FROM promos WHERE code=?", (code,)).fetchone()
+        if not pr: await m.answer("❌ Промокод не найден."); return
+        if pr["max_uses"] and pr["uses"] >= pr["max_uses"]: await m.answer("❌ Промокод исчерпан."); return
+        used = c.execute("SELECT 1 FROM promo_used WHERE code=? AND tg_id=?", (code, uid)).fetchone()
+        if used: await m.answer("❌ Ты уже активировал этот промокод."); return
+        c.execute("INSERT INTO promo_used(code,tg_id) VALUES(?,?)", (code, uid))
+        c.execute("UPDATE promos SET uses=uses+1 WHERE code=?", (code,)); c.commit()
+    u = get_u(uid); u["coins"] += pr["coins"]; u["xp"] += pr["xp"]; save_u(uid, u)
+    await m.answer(f"✅ Промокод <b>{code}</b> активирован!\n🪙 +{pr['coins']} • ⭐ +{pr['xp']} XP", parse_mode="HTML")
+
+async def show_help(t):
+    lines = [
+        "🎮 Игры: Шахта Дракона, Босс, Колесо, Викторина",
+        "📦 Кейсы: 3 тира, дроп идёт в Сокровищницу",
+        "🏆 Сокровищница: забираешь награды прямо в Minecraft",
+        "📢 Подписка на @enworu даёт бонус монет + предмет",
+        f"🌐 Сайт: {SITE} • Сервер: {SERVER}",
+        "🔑 /promo КОД — активировать промокод",
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Канал @enworu", url=CHANNEL_URL), InlineKeyboardButton(text="🌐 Сайт", url="https://www.enwo.ru")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+    await send_card(t, "ℹ️ ПОМОЩЬ", "ENERGY WORLD • Minecraft 1.21.11", lines, kb, (90, 160, 255), footer=f"mc.enwo.ru • www.enwo.ru • t.me/{CHANNEL}")
+
+# ─────────── ADMIN PANEL ───────────
+async def adm_panel(t):
+    with db() as c:
+        users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        coins = c.execute("SELECT COALESCE(SUM(coins),0) FROM users").fetchone()[0]
+        vaults = c.execute("SELECT COUNT(*) FROM users WHERE vault!='[]' AND vault!=''").fetchone()[0]
+    lines = [f"👥 Пользователей: {users}", f"🪙 Монет в системе: {coins}", f"🏆 Пользователей с наградами: {vaults}", f"🛠 Тех. работы: {'ВКЛ' if cfg('maintenance') else 'ВЫКЛ'}"]
+    await send_card(t, "👑 АДМИН-ПАНЕЛЬ", "Полное управление ботом и экономикой", lines, kb_admin(), (255, 190, 70), footer=f"Админов в системе: {len(ADMIN_IDS)}+DB")
+
+async def ask_adm(c: CallbackQuery, state: FSMContext, act: str, prompt: str):
+    await state.set_state(AdmFSM.wait); await state.update_data(act=act)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="adm_cancel")]])
+    await c.message.answer(f"✏️ <b>{prompt}</b>", reply_markup=kb, parse_mode="HTML")
     await c.answer()
 
-@dp.callback_query(F.data == "claim")
-async def claim(c: CallbackQuery):
-    u = get_user(c.from_user.id)
-    if not u["mc_nick"]:
-        await c.message.answer("❌ Сначала привяжи ник!", reply_markup=back_kb())
+@dp.callback_query(F.data == "adm_cancel")
+async def cb_adm_cancel(c: CallbackQuery, state: FSMContext):
+    await state.clear(); await c.answer("Отменено"); await adm_panel(c)
+
+@dp.callback_query(F.data.startswith("adm_"))
+async def cb_adm(c: CallbackQuery, state: FSMContext):
+    if not is_admin(c.from_user.id):
+        await c.answer("⛔ Нет доступа", show_alert=True); return
+    d = c.data; uid = c.from_user.id
+    if d == "adm_stats":
+        with db() as conn:
+            rows = conn.execute("SELECT COUNT(*),COALESCE(SUM(coins),0),COALESCE(SUM(xp),0) FROM users").fetchone()
+            promos = conn.execute("SELECT COUNT(*) FROM promos").fetchone()[0]
         await c.answer()
-        return
-    items = json.loads(u["vault"] or "[]")
-    if not items:
-        await c.message.answer("Пусто.", reply_markup=back_kb())
+        await c.message.answer(f"📊 <b>Статистика</b>\n👥 Юзеров: {rows[0]}\n🪙 Монет: {rows[1]}\n⭐ XP: {rows[2]}\n📦 Промокодов: {promos}", parse_mode="HTML"); return
+    if d in ("adm_self_100", "adm_self_500", "adm_self_1000"):
+        amt = int(d.rsplit("_", 1)[1]); u = get_u(uid); u["coins"] += amt; save_u(uid, u)
+        await c.answer(f"+{amt} 🪙"); await adm_panel(c); return
+    if d == "adm_self_xp":
+        u = get_u(uid); u["xp"] += 500; save_u(uid, u); await c.answer("+500 XP"); await adm_panel(c); return
+    if d == "adm_self_item":
+        u = get_u(uid); u["vault"].append({"type": "item", "item": "minecraft:diamond", "amount": 5, "label": "💎 5 алмазов (админ)"}); save_u(uid, u)
+        await c.answer("+5 алмазов в Сокровищницу"); await adm_panel(c); return
+    if d == "adm_econ":
         await c.answer()
-        return
-    lines = ["📦 *Выдано в Minecraft:*"]
-    coins_add = 0
-    for r in items:
-        if r["type"] == "item":
-            await rcon(f"give {u['mc_nick']} {r['item']} {r['amount']}")
-            lines.append(f"✅ {r['label']}")
-        elif r["type"] == "xp":
-            await rcon(f"xp add {u['mc_nick']} {r['points']} points")
-            lines.append(f"✅ {r['label']}")
-        else:
-            coins_add += r["amount"]
-            lines.append(f"🪙 {r['label']} (осталось в боте)")
-    update_user(c.from_user.id, vault="[]", coins=u["coins"] + coins_add)
-    await c.message.answer(
-        "\n".join(lines),
-        reply_markup=back_kb(),
-        parse_mode="Markdown",
-    )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✏️ Изменить параметр", callback_data="adm_input_setting")],
+            [InlineKeyboardButton(text=f"daily_base = {cfg('daily_base')}", callback_data="adm_set_daily_base"), InlineKeyboardButton(text=f"channel_bonus = {cfg('channel_bonus')}", callback_data="adm_set_channel_bonus")],
+            [InlineKeyboardButton(text=f"case_common = {cfg('case_common')}", callback_data="adm_set_case_common"), InlineKeyboardButton(text=f"case_epic = {cfg('case_epic')}", callback_data="adm_set_case_epic")],
+            [InlineKeyboardButton(text=f"case_legend = {cfg('case_legend')}", callback_data="adm_set_case_legend"), InlineKeyboardButton(text=f"quiz_reward = {cfg('quiz_reward')}", callback_data="adm_set_quiz_reward")],
+            [InlineKeyboardButton(text=f"mines_tnt = {cfg('mines_tnt')}", callback_data="adm_set_mines_tnt"), InlineKeyboardButton(text=f"boss_turns = {cfg('boss_turns')}", callback_data="adm_set_boss_turns")],
+            [InlineKeyboardButton(text=f"announce_rcon = {cfg('announce_rcon')}", callback_data="adm_set_announce_rcon"), InlineKeyboardButton(text="🔙 Админка", callback_data="adm_home")]
+        ])
+        await c.message.answer("⚙️ <b>Экономика и настройки</b>\nНажми параметр для быстрого редактирования:", reply_markup=kb, parse_mode="HTML"); return
+    if d == "adm_pools":
+        await c.answer()
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✏️ Редактировать daily JSON", callback_data="adm_input_daily")], [InlineKeyboardButton(text="✏️ Редактировать cases JSON", callback_data="adm_input_cases")], [InlineKeyboardButton(text="🔙 Админка", callback_data="adm_home")]])
+        await c.message.answer("🎁 <b>Пулы наград</b>\nФормат reward: {type: item/xp/coins, item, amount/points, label, w}\nМожно полностью переписать JSON!", reply_markup=kb, parse_mode="HTML"); return
+    if d == "adm_admins":
+        with db() as conn: adb = [r[0] for r in conn.execute("SELECT tg_id FROM admins").fetchall()]
+        await c.answer()
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➕ Добавить админа", callback_data="adm_input_addadm")], [InlineKeyboardButton(text="➖ Удалить админа", callback_data="adm_input_deladm")], [InlineKeyboardButton(text="🔙 Админка", callback_data="adm_home")]])
+        await c.message.answer(f"👑 <b>Админы</b>\nEnv/код: {sorted(x for x in ADMIN_IDS if x)}\nВ БД: {adb}", reply_markup=kb, parse_mode="HTML"); return
+    if d == "adm_maint":
+        set_cfg("maintenance", 0 if cfg("maintenance") else 1); await c.answer("Переключено"); await adm_panel(c); return
+    if d == "adm_reset_cd":
+        with db() as conn:
+            conn.execute("UPDATE users SET last_daily=NULL, last_game=NULL"); conn.commit()
+        await c.answer("Кулдауны сброшены всем"); await adm_panel(c); return
+    if d == "adm_home":
+        await c.answer(); await adm_panel(c); return
+    if d.startswith("adm_set_"):
+        key = d[len("adm_set_"):]
+        if key in DEF_SETTINGS and key != "maintenance":
+            set_cfg(key, 0 if cfg(key) == 1 and key in ("announce_rcon",) else (int(cfg(key)) + 10 if key != "announce_rcon" else 1))
+        await c.answer("Изменено"); await adm_panel(c); return
+    if d == "adm_input_setting": await ask_adm(c, state, "setting", "Введи: <code>ключ значение</code>\nНапример: <code>daily_base 75</code>"); return
+    if d == "adm_input_give": await ask_adm(c, state, "give", "Формат: <code>ID coins 500</code> или <code>ID xp 500</code> или <code>ID item minecraft:diamond 3</code>"); return
+    if d == "adm_input_promo": await ask_adm(c, state, "promo", "Формат: <code>КОД монеты xp макс_использований</code>"); return
+    if d == "adm_input_bcast": await ask_adm(c, state, "bcast", "Введи текст рассылки (HTML можно):"); return
+    if d == "adm_input_rcon": await ask_adm(c, state, "rcon", "Введи RCON-команду (например <code>list</code> или <code>give Nick diamond 1</code>):"); return
+    if d == "adm_input_daily": await ask_adm(c, state, "dailyjson", "Вставь JSON-массив ежедневного пула:"); return
+    if d == "adm_input_cases": await ask_adm(c, state, "casesjson", "Вставь JSON-объект {common:[], epic:[], legend:[]}:"); return
+    if d == "adm_input_addadm": await ask_adm(c, state, "addadm", "Введи TG ID нового админа:"); return
+    if d == "adm_input_deladm": await ask_adm(c, state, "deladm", "Введи TG ID для удаления из БД-админов:"); return
     await c.answer()
 
-@dp.callback_query(F.data == "back")
-async def back(c: CallbackQuery):
-    await c.message.edit_text("🏴‍☠️ Главное меню:", reply_markup=main_kb())
-    await c.answer()
+@dp.message(AdmFSM.wait)
+async def adm_input(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id): await state.clear(); return
+    data = await state.get_data(); act = data.get("act"); text = (m.text or "").strip()
+    try:
+        if act == "setting":
+            k, v = text.split(maxsplit=1)
+            if k not in DEF_SETTINGS: raise ValueError("Неизвестный ключ")
+            vv = json.loads(v) if v in ("true", "false") or v.replace("-", "").isdigit() else v
+            set_cfg(k, int(vv) if isinstance(vv, str) and vv.lstrip("-").isdigit() else vv)
+            await m.answer(f"✅ {k} = {cfg(k)}")
+        elif act == "give":
+            parts = text.split()
+            tid = int(parts[0]); typ = parts[1].lower(); u = get_u(tid)
+            if typ == "coins": u["coins"] += int(parts[2]); msg = f"+{parts[2]} 🪙"
+            elif typ == "xp": u["xp"] += int(parts[2]); msg = f"+{parts[2]} XP"
+            elif typ == "item":
+                it, amt = parts[2], int(parts[3]) if len(parts) > 3 else 1
+                u["vault"].append({"type": "item", "item": it, "amount": amt, "label": f"🎁 {it} x{amt} (админ)"}); msg = f"+{it} x{amt} в сокровищницу"
+            else: raise ValueError("Тип: coins/xp/item")
+            save_u(tid, u); await m.answer(f"✅ Пользователю {tid}: {msg}")
+        elif act == "promo":
+            parts = text.split(); code = parts[0].upper(); coins, xp = int(parts[1]), int(parts[2]); mx = int(parts[3]) if len(parts) > 3 else 0
+            with db() as c:
+                c.execute("INSERT OR REPLACE INTO promos(code,coins,xp,uses,max_uses) VALUES(?,?,?,0,?)", (code, coins, xp, mx)); c.commit()
+            await m.answer(f"✅ Промокод <code>{code}</code>: +{coins}🪙 +{xp}XP (лимит {mx or '∞'})", parse_mode="HTML")
+        elif act == "bcast":
+            with db() as c: ids = [r[0] for r in c.execute("SELECT tg_id FROM users").fetchall()]
+            sent = 0
+            for i in ids:
+                try: await bot.send_message(i, text, parse_mode="HTML"); sent += 1; await asyncio.sleep(0.04)
+                except Exception: pass
+            await m.answer(f"✅ Рассылка: {sent}/{len(ids)}")
+        elif act == "rcon":
+            res = await rcon(text); await m.answer(f"🔧 RCON:\n<code>{html.escape(res[:3500] or 'OK (пустой ответ)')}</code>", parse_mode="HTML")
+        elif act in ("dailyjson", "casesjson"):
+            obj = json.loads(text)
+            if act == "dailyjson" and not isinstance(obj, list): raise ValueError("Нужен массив")
+            if act == "casesjson" and not isinstance(obj, dict): raise ValueError("Нужен объект")
+            set_cfg("pool_daily" if act == "dailyjson" else "pool_cases", obj)
+            await m.answer("✅ Пулы сохранены!")
+        elif act in ("addadm", "deladm"):
+            tid = int(text)
+            with db() as c:
+                if act == "addadm": c.execute("INSERT OR IGNORE INTO admins(tg_id) VALUES(?)", (tid,))
+                else: c.execute("DELETE FROM admins WHERE tg_id=?", (tid,))
+                c.commit()
+            await m.answer("✅ Готово")
+    except Exception as e:
+        await m.answer(f"❌ Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+    await state.clear()
+    await m.answer("👑 Возврат в админку: /admin")
 
-# ─────────────────────── ЗАПУСК ───────────────────────
+@dp.message(Command("admin"))
+async def cmd_admin(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.answer("⛔ Доступ только для админов.\nДобавь свой ID в <code>ADMIN_IDS</code> в bot.py.", parse_mode="HTML"); return
+    await adm_panel(m)
+
+# ─────────── BOTTOM MENU HANDLER ───────────
+@dp.message(F.text == "🎮 Игры")
+async def t_games(m: Message):
+    await m.answer("Выбирай игру 👇", reply_markup=kb_games())
+    lines = ["⛏ Шахта Дракона", "🐉 Битва с Боссом", "🎰 Колесо Фортуны", "🧠 Викторина Minecraft"]
+    await send_card(m, "🎮 ИГРОВОЙ ЦЕНТР", "Жми кнопку ниже", lines, kb_games(), (110, 100, 255))
+
+@dp.message(F.text == "🎁 Ежедневно")
+async def t_daily(m: Message): await show_daily(m)
+
+@dp.message(F.text == "📦 Кейсы")
+async def t_cases(m: Message): await show_cases(m)
+
+@dp.message(F.text == "🗡 Квесты")
+async def t_quests(m: Message): await show_quests(m)
+
+@dp.message(F.text == "🏆 Сокровищница")
+async def t_vault(m: Message): await show_vault(m)
+
+@dp.message(F.text == "👤 Профиль")
+async def t_profile(m: Message): await show_profile(m)
+
+@dp.message(F.text == "📢 Канал @enworu")
+async def t_channel(m: Message):
+    u = get_u(m.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📢 Открыть @enworu", url=CHANNEL_URL)], [InlineKeyboardButton(text="🎁 Забрать бонус за подписку", callback_data="sub_check")], [InlineKeyboardButton(text="🔙 В меню", callback_data="main_menu")]])
+    txt = f"⚡ <b>ENERGYWORLD — Minecraft сервер 1.21.11</b>\n\n🌐 Сайт: {SITE}\n🎮 Сервер: {SERVER}\n📢 Канал: @{CHANNEL}\n\nПодпишись на канал и получи <b>+{cfg('channel_bonus')} 🪙 и предмет в Сокровищницу</b>!"
+    await m.answer(txt, reply_markup=kb, parse_mode="HTML")
+
+@dp.message(F.text == "🔗 Привязать ник")
+async def t_link(m: Message):
+    await m.answer("Введи Minecraft-ник (3–16 символов, латиница/цифры/_):")
+    await dp.fsm.get_context(bot=bot, chat_id=m.chat.id, user_id=m.from_user.id).set_state(NickFSM.wait) if hasattr(dp, "fsm") else None
+
+@dp.message(F.text == "ℹ️ Помощь")
+async def t_help(m: Message): await show_help(m)
+
+@dp.message(F.text == "👑 Админка")
+async def t_admin(m: Message):
+    if not is_admin(m.from_user.id): await m.answer("⛔ Нет доступа"); return
+    await adm_panel(m)
+
+@dp.message()
+async def fallback(m: Message):
+    if m.text and not m.text.startswith("/"):
+        await m.answer("Не понял команду. Используй кнопки меню снизу 👇 или /help", reply_markup=bottom_kb(m.from_user.id))
+
+# ─────────── NOOP / STARTUP ───────────
+@dp.callback_query(F.data == "noop")
+async def cb_noop(c: CallbackQuery): await c.answer()
+
 async def main():
+    global BOT_USERNAME
     init_db()
-    print(f"[DB] Файл базы: {DB_PATH}")
-    print("[BOT] Запуск polling...")
+    try:
+        me = await bot.get_me(); BOT_USERNAME = me.username or BOT_USERNAME
+    except Exception as e: print("[ME]", e)
+    if not ADMIN_IDS or ADMIN_IDS == {0}:
+        print("[!] ADMIN_IDS пуст! Впиши свой TG ID в ADMIN_IDS в bot.py или env ADMIN_IDS=...")
+    print(f"[DB] {DB_PATH}\n[PIL] {PIL_OK}\n[BOT] Polling...")
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
