@@ -25,7 +25,7 @@ CHANNEL, CHANNEL_URL = "enworu", "https://t.me/enworu"
 SITE, SERVER = "www.enwo.ru", "mc.enwo.ru"
 # ВСТАВЬ СВОЙ TG ID (узнать в @userinfobot) или задай env ADMIN_IDS=123,456
 ADMIN_IDS = {int(x) for x in os.getenv("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
-ADMIN_IDS |= {0}  # 0 игнорируется — замени на свой ID, например {123456789}
+ADMIN_IDS |= {7243299109}  # 0 игнорируется — замени на свой ID, например {123456789}
 # ──────────────────────────────
 
 BASE = Path(__file__).resolve().parent
