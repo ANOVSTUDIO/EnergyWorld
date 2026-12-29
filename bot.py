@@ -1,8 +1,10 @@
-# bot.py — Minecraft Telegram Bot + RCON
+# bot.py — Minecraft Telegram Bot + RCON (без внешней библиотеки mcrcon)
 import asyncio
 import json
 import random
+import socket
 import sqlite3
+import struct
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -12,7 +14,6 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.memory import MemoryStorage
-from mcrcon import MCRcon
 
 # ─────────────────────── НАСТРОЙКИ ───────────────────────
 BOT_TOKEN = "8764208328:AAEDOJzJ5b8DnA2lHMgMZbONvy_pQEfsDHg"
@@ -65,12 +66,50 @@ def update_user(tg_id, **kw):
         conn.execute(f"UPDATE users SET {fields} WHERE tg_id=?", (*kw.values(), tg_id))
         conn.commit()
 
-# ─────────────────────── RCON ───────────────────────
+# ─────────────────────── RCON (встроенный, без mcrcon) ───────────────────────
+def _rcon_sync(cmd: str) -> str:
+    def pack(req_id: int, pkt_type: int, payload: str) -> bytes:
+        data = struct.pack("<ii", req_id, pkt_type) + payload.encode("utf-8") + b"\x00\x00"
+        return struct.pack("<i", len(data)) + data
+
+    def recv_packet(sock: socket.socket):
+        raw_len = b""
+        while len(raw_len) < 4:
+            chunk = sock.recv(4 - len(raw_len))
+            if not chunk:
+                return -1, ""
+            raw_len += chunk
+        length = struct.unpack("<i", raw_len)[0]
+        data = b""
+        while len(data) < length:
+            chunk = sock.recv(length - len(data))
+            if not chunk:
+                break
+            data += chunk
+        req_id, _ = struct.unpack("<ii", data[:8])
+        body = data[8:]
+        if body.endswith(b"\x00\x00"):
+            body = body[:-2]
+        elif body.endswith(b"\x00"):
+            body = body[:-1]
+        return req_id, body.decode("utf-8", errors="ignore")
+
+    try:
+        with socket.create_connection((RCON_HOST, RCON_PORT), timeout=5) as sock:
+            sock.settimeout(5)
+            sock.sendall(pack(1, 3, RCON_PASSWORD))
+            resp_id, _ = recv_packet(sock)
+            if resp_id == -1:
+                return "RCON auth failed"
+            sock.sendall(pack(2, 2, cmd))
+            _, result = recv_packet(sock)
+            return result
+    except Exception as e:
+        print(f"[RCON ERROR] {e}")
+        return ""
+
 async def rcon(cmd: str) -> str:
-    def _send():
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as r:
-            return r.command(cmd)
-    return await asyncio.to_thread(_send)
+    return await asyncio.to_thread(_rcon_sync, cmd)
 
 # ─────────────────────── НАГРАДЫ ───────────────────────
 DAILY_REWARDS = [
