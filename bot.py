@@ -1,6 +1,7 @@
-# bot.py — Minecraft Telegram Bot + RCON (без внешней библиотеки mcrcon)
+# bot.py — Minecraft Telegram Bot + RCON (без mcrcon, БД в /app/data)
 import asyncio
 import json
+import os
 import random
 import socket
 import sqlite3
@@ -22,7 +23,9 @@ RCON_PORT = 25922
 RCON_PASSWORD = "gJ13SVmJyx"
 
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = str(BASE_DIR / "bot.db")
+DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data" if Path("/app").exists() else BASE_DIR))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = str(DATA_DIR / "bot.db")
 # ──────────────────────────────────────────────────────────
 
 bot = Bot(token=BOT_TOKEN)
@@ -66,43 +69,79 @@ def update_user(tg_id, **kw):
         conn.execute(f"UPDATE users SET {fields} WHERE tg_id=?", (*kw.values(), tg_id))
         conn.commit()
 
-# ─────────────────────── RCON (встроенный, без mcrcon) ───────────────────────
+# ─────────────────────── RCON (встроенный socket, без mcrcon) ───────────────────────
+def _rcon_pack(req_id: int, pkt_type: int, payload: str) -> bytes:
+    data = struct.pack("<ii", req_id, pkt_type) + payload.encode("utf-8") + b"\x00\x00"
+    return struct.pack("<i", len(data)) + data
+
+def _rcon_recv(sock: socket.socket):
+    raw_len = b""
+    while len(raw_len) < 4:
+        chunk = sock.recv(4 - len(raw_len))
+        if not chunk:
+            return -1, 0, ""
+        raw_len += chunk
+    length = struct.unpack("<i", raw_len)[0]
+    data = b""
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        if not chunk:
+            break
+        data += chunk
+    if len(data) < 8:
+        return -1, 0, ""
+    req_id, pkt_type = struct.unpack("<ii", data[:8])
+    body = data[8:]
+    while body.endswith(b"\x00"):
+        body = body[:-1]
+    return req_id, pkt_type, body.decode("utf-8", errors="ignore")
+
 def _rcon_sync(cmd: str) -> str:
-    def pack(req_id: int, pkt_type: int, payload: str) -> bytes:
-        data = struct.pack("<ii", req_id, pkt_type) + payload.encode("utf-8") + b"\x00\x00"
-        return struct.pack("<i", len(data)) + data
-
-    def recv_packet(sock: socket.socket):
-        raw_len = b""
-        while len(raw_len) < 4:
-            chunk = sock.recv(4 - len(raw_len))
-            if not chunk:
-                return -1, ""
-            raw_len += chunk
-        length = struct.unpack("<i", raw_len)[0]
-        data = b""
-        while len(data) < length:
-            chunk = sock.recv(length - len(data))
-            if not chunk:
-                break
-            data += chunk
-        req_id, _ = struct.unpack("<ii", data[:8])
-        body = data[8:]
-        if body.endswith(b"\x00\x00"):
-            body = body[:-2]
-        elif body.endswith(b"\x00"):
-            body = body[:-1]
-        return req_id, body.decode("utf-8", errors="ignore")
-
     try:
         with socket.create_connection((RCON_HOST, RCON_PORT), timeout=5) as sock:
-            sock.settimeout(5)
-            sock.sendall(pack(1, 3, RCON_PASSWORD))
-            resp_id, _ = recv_packet(sock)
-            if resp_id == -1:
-                return "RCON auth failed"
-            sock.sendall(pack(2, 2, cmd))
-            _, result = recv_packet(sock)
+            sock.settimeout(3)
+            # Авторизация
+            sock.sendall(_rcon_pack(1, 3, RCON_PASSWORD))
+            auth_ok = False
+            for _ in range(5):
+                rid, ptype, _ = _rcon_recv(sock)
+                if rid == -1:
+                    print("[RCON] Auth failed (id=-1)")
+                    return ""
+                if rid == 1 and ptype == 2:
+                    auth_ok = True
+                    break
+                if rid == 1 and ptype == 0:
+                    # некоторые сервера сначала шлют пустой пакет
+                    continue
+            if not auth_ok:
+                print("[RCON] Auth failed (no auth response)")
+                return ""
+
+            # Команда
+            sock.sendall(_rcon_pack(2, 2, cmd))
+            result = ""
+            for _ in range(5):
+                try:
+                    rid, ptype, body = _rcon_recv(sock)
+                except socket.timeout:
+                    break
+                if rid == -1:
+                    break
+                if rid == 2:
+                    if body:
+                        result += body
+                    # для give/xp обычно один ответ; если пришёл пустой — выходим
+                    if ptype == 0:
+                        # подождём ещё чуть-чуть на случай фрагмента
+                        sock.settimeout(0.2)
+                        try:
+                            rid2, ptype2, body2 = _rcon_recv(sock)
+                            if rid2 == 2 and body2:
+                                result += body2
+                        except Exception:
+                            pass
+                        break
             return result
     except Exception as e:
         print(f"[RCON ERROR] {e}")
